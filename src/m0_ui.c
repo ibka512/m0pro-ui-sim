@@ -110,7 +110,9 @@ static const char *g_dac_filters[2] = {
 };
 
 static const char *g_bt_codec_names[4] = {"LDAC", "aptX", "AAC", "SBC"};
+#if M0_ENABLE_DEMO_DATA
 static const char *g_bt_devices[3] = {"Sony WH-1000XM5", "AirPods Pro 2", "iPhone 16 Pro"};
+#endif
 static const char *g_ws_labels[4] = {TR("关闭", "Off"), TR("暂停", "Pause"), TR("下一曲", "Next"), TR("上一曲", "Prev")};
 static const char *g_ws_full_names[4] = {TR("关闭", "Off"), TR("播放/暂停", "Play/Pause"), TR("下一曲", "Next"), TR("上一曲", "Prev")};
 
@@ -389,7 +391,7 @@ static const uint32_t *list_focus_cover(const m0_ui *ui, int track_idx) {
 }
 
 static void request_preview_cover(m0_ui *ui, int track_idx) {
-    if (!ui || track_idx < 0 || !ui->cover_loader) return;
+    if (!ui || track_idx < 0 || (!ui->cover_loader && !ui->cover_async_loader)) return;
     if ((ui->preview_cover_valid && ui->preview_cover_track == track_idx) ||
         (ui->real_cover_valid && ui->real_cover_track == track_idx)) {
         ui->preview_cover_want = track_idx;
@@ -812,8 +814,20 @@ static const uint32_t *qthumb_lookup(m0_ui *ui, int track_idx) {
     return ui->qthumb_has_art[slot] ? ui->qthumb_px[slot] : NULL;
 }
 
+/* Returns 1=ready, 0=pending(retry next frame), -1=none/error */
+static int cover_fetch(m0_ui *ui, const char *path, uint32_t *out_argb, int dst_size) {
+    if (!ui || !path || !path[0] || !out_argb || dst_size <= 0) return -1;
+    if (ui->cover_async_loader) {
+        return ui->cover_async_loader(ui->cover_async_ctx, path, out_argb, dst_size);
+    }
+    if (ui->cover_loader) {
+        return ui->cover_loader(ui->cover_loader_ctx, path, out_argb, dst_size) ? 1 : -1;
+    }
+    return -1;
+}
+
 static void qthumb_step_decode(m0_ui *ui) {
-    if (!ui || !ui->queue_open || !ui->cover_loader || ui->queue_count <= 0) return;
+    if (!ui || !ui->queue_open || (!ui->cover_loader && !ui->cover_async_loader) || ui->queue_count <= 0) return;
     static const int offsets[M0_QTHUMB_SLOTS] = {0, -1, 1, -2, 2, -3, 3};
     for (int k = 0; k < M0_QTHUMB_SLOTS; k++) {
         int qpos = ui->queue_cursor + offsets[k];
@@ -832,10 +846,12 @@ static void qthumb_step_decode(m0_ui *ui) {
             if (ui->qthumb_track[i] < 0) { victim = i; break; }
             if (ui->qthumb_age[i] < best_age) { best_age = ui->qthumb_age[i]; victim = i; }
         }
-        bool ok = ui->cover_loader(ui->cover_loader_ctx, rpath, ui->qthumb_px[victim], M0_QTHUMB_SIZE);
+        int rc = cover_fetch(ui, rpath, ui->qthumb_px[victim], M0_QTHUMB_SIZE);
+        if (rc == 0) return; /* pending on background worker: retry next tick */
         ui->qthumb_track[victim] = tid;
-        ui->qthumb_has_art[victim] = ok;
+        ui->qthumb_has_art[victim] = (rc > 0);
         ui->qthumb_age[victim] = ++ui->qthumb_clock;
+        ui->dirty = true;
         return; /* Decode at most 1 thumbnail per frame to keep 60fps smooth */
     }
 }
@@ -851,8 +867,69 @@ static inline uint32_t ui_blend_rgb(uint32_t c0, uint32_t c1, float t) {
     return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
+static void downsample_argb_240_to_112(const uint32_t *src240, uint32_t *dst112) {
+    for (int dy = 0; dy < M0_COVER_SIZE; dy++) {
+        int sy0 = (dy * M0_H) / M0_COVER_SIZE;
+        int sy1 = ((dy + 1) * M0_H) / M0_COVER_SIZE;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > M0_H) sy1 = M0_H;
+        uint32_t *drow = dst112 + dy * M0_COVER_SIZE;
+        for (int dx = 0; dx < M0_COVER_SIZE; dx++) {
+            int sx0 = (dx * M0_W) / M0_COVER_SIZE;
+            int sx1 = ((dx + 1) * M0_W) / M0_COVER_SIZE;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > M0_W) sx1 = M0_W;
+            uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (int sy = sy0; sy < sy1; sy++) {
+                const uint32_t *srow = src240 + sy * M0_W;
+                for (int sx = sx0; sx < sx1; sx++) {
+                    uint32_t c = srow[sx];
+                    sr += (c >> 16) & 0xFFu;
+                    sg += (c >> 8) & 0xFFu;
+                    sb += c & 0xFFu;
+                    cnt++;
+                }
+            }
+            if (cnt == 0) cnt = 1;
+            drow[dx] = 0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+        }
+    }
+}
+
+static int load_cover_hd_to_bg(m0_ui *ui, int track_idx, uint32_t *dst_112, m0_theme *dst_theme) {
+    if (!ui || (!ui->cover_loader && !ui->cover_async_loader) || track_idx < 0 || !dst_112) return -1;
+    const char *path = m0_ui_track_path(ui, track_idx);
+    if (!path || !path[0]) return -1;
+    /* Decode native 240x240 directly into the existing bg_scaled buffer (zero extra RAM!). */
+    int rc = cover_fetch(ui, path, ui->bg_scaled, M0_W);
+    if (rc == 0) return 0; /* pending on background worker: zero stall! */
+    if (rc > 0) {
+        downsample_argb_240_to_112(ui->bg_scaled, dst_112);
+        if (dst_theme) m0_theme_from_cover(dst_112, M0_COVER_SIZE, dst_theme);
+        ui->bg_hd_valid = true;
+        ui->bg_hd_track = track_idx;
+        /* Reset tried flag unless this is the active track, so returning to NP re-upgrades it. */
+        ui->bg_hd_tried_track = (track_idx == ui->active_track) ? track_idx : -1;
+        ui->bg_scaled_src = dst_112;
+        ui->bg_scaled_gen = ui->cover_gen + 1u;
+        return 1;
+    }
+    ui->bg_hd_valid = false;
+    ui->bg_hd_track = -1;
+    ui->bg_hd_tried_track = (track_idx == ui->active_track) ? track_idx : -1;
+    ui->bg_scaled_src = NULL;
+    return -1;
+}
+
 static void blit_cover_fullbleed_cached(m0_ui *ui, const uint32_t *src) {
     if (!src) return;
+    /* Fast path: bg_scaled already holds native 240x240 HD pixels for this track. */
+    if (ui->bg_hd_valid &&
+        ((src == ui->real_cover && ui->real_cover_valid && ui->bg_hd_track == ui->real_cover_track) ||
+         (src == ui->preview_cover && ui->preview_cover_valid && ui->bg_hd_track == ui->preview_cover_track))) {
+        memcpy(ui->gfx.fb, ui->bg_scaled, sizeof(ui->bg_scaled));
+        return;
+    }
     if (ui->bg_scaled_src != src || ui->bg_scaled_gen != ui->cover_gen) {
         /* Render scaled 112x112 -> 240x240 once into cache using Q16 integer fast path */
         m0_gfx_blit_rrect_scaled(&ui->gfx, src, M0_COVER_SIZE, M0_COVER_SIZE,
@@ -860,6 +937,8 @@ static void blit_cover_fullbleed_cached(m0_ui *ui, const uint32_t *src) {
         memcpy(ui->bg_scaled, ui->gfx.fb, sizeof(ui->bg_scaled));
         ui->bg_scaled_src = src;
         ui->bg_scaled_gen = ui->cover_gen;
+        ui->bg_hd_valid = false;
+        ui->bg_hd_track = -1;
         return;
     }
     memcpy(ui->gfx.fb, ui->bg_scaled, sizeof(ui->bg_scaled));
@@ -870,6 +949,7 @@ static void load_active_track_assets(m0_ui *ui, bool instant_theme);
 int m0_ui_load_real_tracks(m0_ui *ui, const char *const *paths, int count) {
     if (!ui) return 0;
     ui->real_cover_valid = false;
+    ui->real_cover_pending = false;
     ui->real_cover_track = -1;
     ui->swipe_prev_valid = false;
     ui->swipe_next_valid = false;
@@ -879,6 +959,10 @@ int m0_ui_load_real_tracks(m0_ui *ui, const char *const *paths, int count) {
     ui->tab_trans_active = false;
     ui->tab_trans_t = 1.0f;
     ui->tab_decode_pending = false;
+    ui->bg_hd_valid = false;
+    ui->bg_hd_track = -1;
+    ui->bg_hd_tried_track = -1;
+    ui->bg_scaled_src = NULL;
     ui->cover_gen++;
     ui->dirty = true;
     qthumb_reset(ui);
@@ -927,11 +1011,34 @@ void m0_ui_set_cover_loader(m0_ui *ui, m0_cover_loader_fn fn, void *ctx) {
     if (!ui) return;
     ui->cover_loader = fn;
     ui->cover_loader_ctx = ctx;
+    ui->real_cover_pending = false;
     ui->swipe_prev_valid = false;
     ui->swipe_next_valid = false;
     ui->swipe_prev_track = -1;
     ui->swipe_next_track = -1;
     ui->swipe_out_track = -1;
+    ui->bg_hd_valid = false;
+    ui->bg_hd_track = -1;
+    ui->bg_hd_tried_track = -1;
+    ui->bg_scaled_src = NULL;
+    qthumb_reset(ui);
+    load_active_track_assets(ui, true);
+}
+
+void m0_ui_set_async_cover_loader(m0_ui *ui, m0_cover_async_fn fn, void *ctx) {
+    if (!ui) return;
+    ui->cover_async_loader = fn;
+    ui->cover_async_ctx = ctx;
+    ui->real_cover_pending = false;
+    ui->swipe_prev_valid = false;
+    ui->swipe_next_valid = false;
+    ui->swipe_prev_track = -1;
+    ui->swipe_next_track = -1;
+    ui->swipe_out_track = -1;
+    ui->bg_hd_valid = false;
+    ui->bg_hd_track = -1;
+    ui->bg_hd_tried_track = -1;
+    ui->bg_scaled_src = NULL;
     qthumb_reset(ui);
     load_active_track_assets(ui, true);
 }
@@ -941,11 +1048,17 @@ void m0_ui_set_real_cover(m0_ui *ui, int track_idx, const uint32_t *argb) {
     if (!argb || track_idx < 0) {
         ui->real_cover_valid = false;
         ui->real_cover_track = -1;
+        ui->bg_hd_valid = false;
+        ui->bg_hd_track = -1;
+        ui->bg_hd_tried_track = -1;
         return;
     }
     memcpy(ui->real_cover, argb, sizeof(ui->real_cover));
     ui->real_cover_valid = true;
     ui->real_cover_track = track_idx;
+    ui->bg_hd_valid = false;
+    ui->bg_hd_track = -1;
+    ui->bg_hd_tried_track = -1;
     ui->cover_gen++;
     ui->dirty = true;
     m0_theme_from_cover(ui->real_cover, M0_COVER_SIZE, &ui->real_cover_theme);
@@ -1196,28 +1309,47 @@ static void load_active_track_assets(m0_ui *ui, bool instant_theme) {
     if (ui->real_tracks_active && rpath && rpath[0]) {
         ui->real_duration_sec = m0_tag_read_duration_sec(rpath);
     }
-    if (rpath && rpath[0] && ui->cover_loader) {
+    if (rpath && rpath[0] && (ui->cover_loader || ui->cover_async_loader)) {
         if (ui->real_cover_track != ui->active_track || !ui->real_cover_valid) {
             if (ui->preview_cover_valid && ui->preview_cover_track == ui->active_track) {
                 memcpy(ui->real_cover, ui->preview_cover, sizeof(ui->real_cover));
                 ui->real_cover_theme = ui->preview_cover_theme;
                 ui->real_cover_valid = true;
+                ui->real_cover_pending = false;
                 ui->real_cover_track = ui->active_track;
+                if (ui->bg_hd_valid && ui->bg_hd_track == ui->active_track) {
+                    ui->bg_scaled_src = ui->real_cover;
+                    ui->bg_hd_tried_track = ui->active_track;
+                } else {
+                    ui->bg_hd_tried_track = -1;
+                }
                 ui->cover_gen++;
-            } else if (ui->cover_loader(ui->cover_loader_ctx, rpath, ui->real_cover, M0_COVER_SIZE)) {
-                ui->real_cover_valid = true;
-                ui->real_cover_track = ui->active_track;
-                ui->cover_gen++;
-                m0_theme_from_cover(ui->real_cover, M0_COVER_SIZE, &ui->real_cover_theme);
             } else {
-                ui->real_cover_valid = false;
-                ui->real_cover_track = ui->active_track;
-                ui->cover_gen++;
+                int rc = load_cover_hd_to_bg(ui, ui->active_track, ui->real_cover, &ui->real_cover_theme);
+                if (rc > 0) {
+                    ui->real_cover_valid = true;
+                    ui->real_cover_pending = false;
+                    ui->real_cover_track = ui->active_track;
+                    ui->cover_gen++;
+                } else if (rc == 0) {
+                    ui->real_cover_valid = false;
+                    ui->real_cover_pending = true;
+                    ui->real_cover_track = -1;
+                } else {
+                    ui->real_cover_valid = false;
+                    ui->real_cover_pending = false;
+                    ui->real_cover_track = ui->active_track;
+                    ui->cover_gen++;
+                }
             }
         }
     } else if (!rpath) {
         ui->real_cover_valid = false;
+        ui->real_cover_pending = false;
         ui->real_cover_track = -1;
+        ui->bg_hd_valid = false;
+        ui->bg_hd_track = -1;
+        ui->bg_hd_tried_track = -1;
     }
     if (ui->real_cover_valid && ui->real_cover_track == ui->active_track) {
         transition_theme_to_target(ui, &ui->real_cover_theme, instant_theme);
@@ -1542,9 +1674,17 @@ static void set_bt_mode(m0_ui *ui, m0_bt_mode mode) {
     if (mode == M0_BT_RX) {
         /* Shanling M0 Pro supports aptX on Transmit only */
         if (ui->bt_codec == M0_BT_CODEC_APTX) ui->bt_codec = M0_BT_CODEC_LDAC;
+#if M0_ENABLE_DEMO_DATA
         ui->bt_paired_idx = 2; /* iPhone 16 Pro (Rx) */
+#else
+        if (ui->bt_paired_idx >= ui->bt_dev_count) ui->bt_paired_idx = -1;
+#endif
     } else {
+#if M0_ENABLE_DEMO_DATA
         ui->bt_paired_idx = 0; /* Sony WH-1000XM5 (Tx) */
+#else
+        if (ui->bt_paired_idx >= ui->bt_dev_count) ui->bt_paired_idx = -1;
+#endif
     }
 }
 
@@ -2501,6 +2641,7 @@ static void switch_track(m0_ui *ui, int delta, float start_offset_px, bool keep_
         memcpy(ui->real_cover, ui->swipe_next_cover, sizeof(ui->real_cover));
         ui->real_cover_track = new_track;
         ui->real_cover_valid = true;
+        ui->bg_hd_tried_track = -1;
         ui->cover_gen++;
         m0_theme_from_cover(ui->real_cover, M0_COVER_SIZE, &ui->real_cover_theme);
         ui->swipe_next_valid = false;
@@ -2514,6 +2655,7 @@ static void switch_track(m0_ui *ui, int delta, float start_offset_px, bool keep_
         memcpy(ui->real_cover, ui->swipe_prev_cover, sizeof(ui->real_cover));
         ui->real_cover_track = new_track;
         ui->real_cover_valid = true;
+        ui->bg_hd_tried_track = -1;
         ui->cover_gen++;
         m0_theme_from_cover(ui->real_cover, M0_COVER_SIZE, &ui->real_cover_theme);
         ui->swipe_prev_valid = false;
@@ -2931,9 +3073,18 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->gapless = true;
     ui->bt_mode = M0_BT_TX;
     ui->bt_codec = M0_BT_CODEC_LDAC;
+#if M0_ENABLE_DEMO_DATA
     ui->bt_paired_idx = 0;
+#else
+    ui->bt_paired_idx = -1;
+#endif
     ui->bt_scanning = false;
     ui->bt_scan_timer = 0.0f;
+    ui->bt_scan_requested = false;
+    ui->bt_real_active = false;
+    ui->bt_dev_count = 0;
+    memset(ui->bt_dev_names, 0, sizeof(ui->bt_dev_names));
+    memset(ui->bt_dev_macs, 0, sizeof(ui->bt_dev_macs));
     ui->usb_mode = M0_USB_STORAGE;
     ui->resume_playback = true;
     ui->boot_vol_mode = 0;
@@ -2985,10 +3136,11 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
 
     ui->volume = 68;
     ui->vol_limit = 100;
-    ui->bt_enabled = true;
 #if M0_ENABLE_DEMO_DATA
+    ui->bt_enabled = true;
     ui->output_balanced = true;
 #else
+    ui->bt_enabled = false;   /* real device boots on 3.5mm wired until user enables BT */
     ui->output_balanced = false; /* matches wired ES9219C SE 3.5mm init (outputmode=1) */
 #endif
     ui->high_gain = false;
@@ -3035,6 +3187,10 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->preview_cover_track = -1;
     ui->preview_cover_want = -1;
     ui->preview_cover_timer = 0.0f;
+    ui->bg_hd_valid = false;
+    ui->bg_hd_track = -1;
+    ui->bg_hd_tried_track = -1;
+    ui->bg_scaled_src = NULL;
     qthumb_reset(ui);
     ui->morph_row_y = WHEEL_LENS_Y;
 }
@@ -3487,6 +3643,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             } else if (ui->settings_page == M0_SET_BT) {
                 if (ev->y < 36.0f && ev->x >= 170.0f) {
                     ui->bt_scanning = true;
+                    ui->bt_scan_requested = true;
                     ui->bt_scan_timer = 1.6f;
                     show_toast(ui, TR("正在扫描蓝牙设备...", "Scanning BT..."));
                 } else if (ev->y >= 38.0f && ev->y <= 68.0f) {
@@ -3502,7 +3659,12 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     }
                 } else if (ev->y >= 110.0f && ev->y <= 234.0f) {
                     int d = (int)((ev->y - 110.0f) / 41.0f);
-                    if (d >= 0 && d < 3) {
+#if M0_ENABLE_DEMO_DATA
+                    int max_d = ui->bt_real_active ? ui->bt_dev_count : 3;
+#else
+                    int max_d = ui->bt_dev_count;
+#endif
+                    if (d >= 0 && d < max_d) {
                         ui->bt_paired_idx = (ui->bt_paired_idx == d) ? -1 : d;
                         ui->bt_enabled = (ui->bt_paired_idx >= 0);
                     }
@@ -4337,8 +4499,6 @@ void m0_ui_update(m0_ui *ui, float dt) {
             ui->bt_scan_timer = 0.0f;
 #if M0_ENABLE_DEMO_DATA
             show_toast(ui, TR("已发现 3 台蓝牙设备", "3 BT devices found"));
-#else
-            show_toast(ui, TR("蓝牙扫描待接入", "BT scan WIP"));
 #endif
         }
     }
@@ -4360,33 +4520,54 @@ void m0_ui_update(m0_ui *ui, float dt) {
         }
     }
 
+    /* Poll pending async cover decode for active track */
+    if (ui->real_cover_pending && (ui->cover_async_loader || ui->cover_loader)) {
+        int rc = load_cover_hd_to_bg(ui, ui->active_track, ui->real_cover, &ui->real_cover_theme);
+        if (rc > 0) {
+            ui->real_cover_valid = true;
+            ui->real_cover_pending = false;
+            ui->real_cover_track = ui->active_track;
+            ui->cover_gen++;
+            transition_theme_to_target(ui, &ui->real_cover_theme, false);
+            ui->dirty = true;
+        } else if (rc < 0) {
+            ui->real_cover_valid = false;
+            ui->real_cover_pending = false;
+            ui->real_cover_track = ui->active_track;
+            ui->cover_gen++;
+            ui->dirty = true;
+        }
+    }
+
     /* Deferred tab-switch cover decode runs after panel has begun moving (zero tap stall!) */
     if (ui->tab_decode_pending && (!ui->tab_trans_active || ui->tab_trans_t >= 0.09f)) {
         int dtid = ui->tab_decode_tid;
         ui->tab_decode_pending = false;
         ui->tab_decode_tid = -1;
-        if (dtid >= 0 && ui->cover_loader &&
+        if (dtid >= 0 && (ui->cover_loader || ui->cover_async_loader) &&
             !(ui->preview_cover_valid && ui->preview_cover_track == dtid) &&
             !(ui->real_cover_valid && ui->real_cover_track == dtid)) {
-            const char *ppath = m0_ui_track_path(ui, dtid);
-            if (ppath && ppath[0] &&
-                ui->cover_loader(ui->cover_loader_ctx, ppath, ui->preview_cover, M0_COVER_SIZE)) {
+            int rc = load_cover_hd_to_bg(ui, dtid, ui->preview_cover, &ui->preview_cover_theme);
+            if (rc == 0) {
+                ui->tab_decode_pending = true;
+                ui->tab_decode_tid = dtid;
+            } else if (rc > 0) {
                 ui->preview_cover_valid = true;
                 ui->preview_cover_track = dtid;
                 ui->cover_gen++;
-                m0_theme_from_cover(ui->preview_cover, M0_COVER_SIZE, &ui->preview_cover_theme);
                 transition_theme_to_target(ui, &ui->preview_cover_theme, false);
+                ui->dirty = true;
             } else {
                 ui->preview_cover_valid = false;
                 ui->preview_cover_track = dtid;
                 ui->cover_gen++;
+                ui->dirty = true;
             }
-            ui->dirty = true;
         }
     }
 
     /* Debounced preview cover decode for highlighted track in list (keeps wheel scrolling 60fps!) */
-    if (!ui->screen_locked && ui->cover_loader && ui->trans_spring.value < 0.25f &&
+    if (!ui->screen_locked && (ui->cover_loader || ui->cover_async_loader) && ui->trans_spring.value < 0.25f &&
         ui->preview_cover_want >= 0 &&
         !(ui->preview_cover_valid && ui->preview_cover_track == ui->preview_cover_want) &&
         !(ui->real_cover_valid && ui->real_cover_track == ui->preview_cover_want)) {
@@ -4395,48 +4576,64 @@ void m0_ui_update(m0_ui *ui, float dt) {
         }
         if (ui->preview_cover_timer <= 0.0f) {
             ui->preview_cover_timer = 0.0f;
-            const char *ppath = m0_ui_track_path(ui, ui->preview_cover_want);
-            if (ppath && ppath[0] &&
-                ui->cover_loader(ui->cover_loader_ctx, ppath, ui->preview_cover, M0_COVER_SIZE)) {
+            int rc = load_cover_hd_to_bg(ui, ui->preview_cover_want, ui->preview_cover, &ui->preview_cover_theme);
+            if (rc > 0) {
                 ui->preview_cover_valid = true;
                 ui->preview_cover_track = ui->preview_cover_want;
                 ui->cover_gen++;
-                m0_theme_from_cover(ui->preview_cover, M0_COVER_SIZE, &ui->preview_cover_theme);
                 transition_theme_to_target(ui, &ui->preview_cover_theme, false);
-            } else {
+                ui->dirty = true;
+            } else if (rc < 0) {
                 ui->preview_cover_valid = false;
                 ui->preview_cover_track = ui->preview_cover_want;
                 ui->cover_gen++;
+                ui->dirty = true;
             }
+        }
+    }
+
+    /* Lazy 240x240 HD cover upgrade for active track after swipe or returning from Library list */
+    if (!ui->screen_locked && (ui->cover_loader || ui->cover_async_loader) && ui->trans_spring.value > 0.85f &&
+        !ui->swipe_spring.active && !ui->queue_open && !ui->tab_trans_active &&
+        ui->gest != M0_GEST_NP_SWIPE && ui->real_cover_valid &&
+        ui->real_cover_track == ui->active_track &&
+        (!ui->bg_hd_valid || ui->bg_hd_track != ui->active_track) &&
+        ui->bg_hd_tried_track != ui->active_track) {
+        if (load_cover_hd_to_bg(ui, ui->active_track, ui->real_cover, &ui->real_cover_theme) > 0) {
+            ui->cover_gen++;
             ui->dirty = true;
         }
     }
 
     /* Lazy 1-per-frame neighbor cover preload in Now Playing (zero flash on swipe left/right!) */
-    if (!ui->screen_locked && ui->cover_loader && ui->trans_spring.value > 0.85f &&
+    if (!ui->screen_locked && (ui->cover_loader || ui->cover_async_loader) && ui->trans_spring.value > 0.85f &&
         !ui->queue_open && !ui->tab_trans_active && ui->gest != M0_GEST_NP_SWIPE &&
-        m0_ui_track_count(ui) > 1) {
+        !ui->real_cover_pending && m0_ui_track_count(ui) > 1) {
         int prev_tid = neighbor_track(ui, -1);
         int next_tid = neighbor_track(ui, 1);
         if (prev_tid != ui->active_track && ui->swipe_prev_track != prev_tid) {
             const char *pp = m0_ui_track_path(ui, prev_tid);
-            ui->swipe_prev_track = prev_tid;
-            ui->swipe_prev_valid = (pp && pp[0] &&
-                                    ui->cover_loader(ui->cover_loader_ctx, pp, ui->swipe_prev_cover, M0_COVER_SIZE));
-            ui->cover_gen++;
-            ui->dirty = true;
+            int rc = cover_fetch(ui, pp, ui->swipe_prev_cover, M0_COVER_SIZE);
+            if (rc != 0) {
+                ui->swipe_prev_track = prev_tid;
+                ui->swipe_prev_valid = (rc > 0);
+                ui->cover_gen++;
+                ui->dirty = true;
+            }
         } else if (next_tid != ui->active_track && ui->swipe_next_track != next_tid) {
             const char *np = m0_ui_track_path(ui, next_tid);
-            ui->swipe_next_track = next_tid;
-            ui->swipe_next_valid = (np && np[0] &&
-                                    ui->cover_loader(ui->cover_loader_ctx, np, ui->swipe_next_cover, M0_COVER_SIZE));
-            ui->cover_gen++;
-            ui->dirty = true;
+            int rc = cover_fetch(ui, np, ui->swipe_next_cover, M0_COVER_SIZE);
+            if (rc != 0) {
+                ui->swipe_next_track = next_tid;
+                ui->swipe_next_valid = (rc > 0);
+                ui->cover_gen++;
+                ui->dirty = true;
+            }
         }
     }
 
     /* Lazy 1-per-frame real thumbnail decode for visible Play Queue rows (deferred until sheet settles) */
-    if (!ui->screen_locked && ui->queue_open && ui->cover_loader &&
+    if (!ui->screen_locked && ui->queue_open && (ui->cover_loader || ui->cover_async_loader) &&
         !ui->queue_spring.active && ui->queue_spring.value > 0.88f) {
         qthumb_step_decode(ui);
     }
@@ -5414,6 +5611,9 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
             }
         } else if (np_vis >= 0.995f) {
             blit_cover_fullbleed_cached(ui, track_cover(ui, ui->active_track));
+        } else if (ui->bg_hd_valid && ui->bg_hd_track == ui->active_track) {
+            m0_gfx_blit_rrect_scaled(g, ui->bg_scaled, M0_W, M0_H,
+                                     0.0f, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
         } else {
             m0_gfx_blit_rrect_scaled(g, track_cover(ui, ui->active_track), M0_COVER_SIZE, M0_COVER_SIZE,
                                      0.0f, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
@@ -5455,8 +5655,13 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
         float ly = lerpf(0.0f, 27.0f, le);
         float ls = lerpf((float)M0_W, 28.0f, le);
         float lr = lerpf(0.0f, 8.0f, le);
-        m0_gfx_blit_rrect_scaled(g, track_cover(ui, ui->active_track), M0_COVER_SIZE, M0_COVER_SIZE,
-                                 lx, ly, ls, ls, lr, 1.0f, false);
+        if (ui->bg_hd_valid && ui->bg_hd_track == ui->active_track) {
+            m0_gfx_blit_rrect_scaled(g, ui->bg_scaled, M0_W, M0_H,
+                                     lx, ly, ls, ls, lr, 1.0f, false);
+        } else {
+            m0_gfx_blit_rrect_scaled(g, track_cover(ui, ui->active_track), M0_COVER_SIZE, M0_COVER_SIZE,
+                                     lx, ly, ls, ls, lr, 1.0f, false);
+        }
     }
 
     /* Stage 2: Top Track Title & Artist·Album (center cover stays completely open for art & Lyrics tap) */
@@ -6533,17 +6738,41 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                              act ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM, with_alpha(fg, s_t), M0_ALIGN_CENTER);
         }
 
-        for (int d = 0; d < 3; d++) {
-            float ry = 110.0f + (float)d * 42.0f;
-            bool conn = (ui->bt_enabled && ui->bt_paired_idx == d);
-            m0_gfx_fill_rrect(g, 10.0f + off_x, ry, 220.0f, 38.0f, 13.0f,
-                              with_alpha(conn ? th->primary_container : th->surface_container, s_t));
-            m0_icon_bluetooth(g, 24.0f + off_x, ry + 19.0f, 12.5f,
-                              with_alpha(conn ? th->primary : th->on_surface_variant, s_t));
-            m0_gfx_draw_utf8(g, 38.0f + off_x, ry + 11.0f, 128.0f, g_bt_devices[d], 14, M0_WEIGHT_MEDIUM,
-                             with_alpha(conn ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_LEFT);
-            m0_gfx_draw_utf8(g, 220.0f + off_x, ry + 12.0f, 58.0f, conn ? TR("已连", "On") : TR("连接", "Link"), 12,
-                             M0_WEIGHT_SEMIBOLD, with_alpha(conn ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_RIGHT);
+#if M0_ENABLE_DEMO_DATA
+        int bt_cnt = ui->bt_real_active ? ui->bt_dev_count : 3;
+#else
+        int bt_cnt = ui->bt_dev_count;
+#endif
+        if (bt_cnt <= 0) {
+            m0_gfx_fill_rrect(g, 10.0f + off_x, 114.0f, 220.0f, 110.0f, 14.0f,
+                              with_alpha(th->surface_container, s_t));
+            m0_icon_bluetooth(g, 120.0f + off_x, 144.0f, 16.0f,
+                              with_alpha(th->on_surface_variant, s_t * 0.72f));
+            m0_gfx_draw_utf8(g, 120.0f + off_x, 166.0f, 200.0f,
+                             TR("暂无已配对蓝牙设备", "No paired BT devices"), 14, M0_WEIGHT_MEDIUM,
+                             with_alpha(th->on_surface, s_t), M0_ALIGN_CENTER);
+            m0_gfx_draw_utf8(g, 120.0f + off_x, 190.0f, 200.0f,
+                             TR("点右上角「扫描」搜索", "Tap Scan to search"), 12, M0_WEIGHT_REGULAR,
+                             with_alpha(th->on_surface_variant, s_t), M0_ALIGN_CENTER);
+        } else {
+            for (int d = 0; d < bt_cnt && d < 3; d++) {
+                float ry = 110.0f + (float)d * 42.0f;
+                bool conn = (ui->bt_enabled && ui->bt_paired_idx == d);
+                const char *dname = ui->bt_real_active ? ui->bt_dev_names[d]
+#if M0_ENABLE_DEMO_DATA
+                                                       : g_bt_devices[d];
+#else
+                                                       : "";
+#endif
+                m0_gfx_fill_rrect(g, 10.0f + off_x, ry, 220.0f, 38.0f, 13.0f,
+                                  with_alpha(conn ? th->primary_container : th->surface_container, s_t));
+                m0_icon_bluetooth(g, 24.0f + off_x, ry + 19.0f, 12.5f,
+                                  with_alpha(conn ? th->primary : th->on_surface_variant, s_t));
+                m0_gfx_draw_utf8(g, 38.0f + off_x, ry + 11.0f, 128.0f, dname, 14, M0_WEIGHT_MEDIUM,
+                                 with_alpha(conn ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_LEFT);
+                m0_gfx_draw_utf8(g, 220.0f + off_x, ry + 12.0f, 58.0f, conn ? TR("已连", "On") : TR("连接", "Link"), 12,
+                                 M0_WEIGHT_SEMIBOLD, with_alpha(conn ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_RIGHT);
+            }
         }
     } else if (pg == M0_SET_USB) {
         static const char *ut[3] = {TR("U 盘传歌模式", "USB Storage"), TR("USB DAC 声卡", "USB DAC"), TR("USB 数字输出", "USB Audio Out")};
@@ -7257,6 +7486,9 @@ bool m0_ui_load_state(m0_ui *ui, const char *path) {
     ui->volume = (pl.volume < 0) ? 0 : ((pl.volume > ui->vol_limit) ? ui->vol_limit : pl.volume);
     ui->brightness = clampf(pl.brightness, 0.25f, 1.0f);
     ui->bt_enabled = pl.bt_enabled;
+#if !M0_ENABLE_DEMO_DATA
+    ui->bt_paired_idx = -1; /* populated after real bluetoothctl query */
+#endif
     ui->output_balanced = pl.output_balanced;
     ui->high_gain = pl.high_gain;
     ui->eq_preset = (pl.eq_preset >= 0 && pl.eq_preset <= 5) ? pl.eq_preset : 0;

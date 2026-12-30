@@ -43,13 +43,13 @@ $(TARGET_EN): $(SRCS) $(HEADERS)
 
 $(LINUX_CHECK): $(LINUX_SRCS) $(HEADERS)
 	@mkdir -p build
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DM0_PLATFORM_DRYRUN -DM0_ENABLE_DEMO_DATA=0 $(FT_CFLAGS) $(LINUX_SRCS) -o $(LINUX_CHECK) $(FT_LDFLAGS) -lz -lm -ldl
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DM0_PLATFORM_DRYRUN -DM0_ENABLE_DEMO_DATA=0 $(FT_CFLAGS) $(LINUX_SRCS) -o $(LINUX_CHECK) $(FT_LDFLAGS) -lz -lm -lpthread -ldl
 
 linux-check: $(LINUX_CHECK)
 
 $(LINUX_CHECK_EN): $(LINUX_SRCS) $(HEADERS)
 	@mkdir -p build
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DM0_PLATFORM_DRYRUN -DM0_ENABLE_DEMO_DATA=0 -DM0_LANG_EN=1 $(FT_CFLAGS) $(LINUX_SRCS) -o $(LINUX_CHECK_EN) $(FT_LDFLAGS) -lz -lm -ldl
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DM0_PLATFORM_DRYRUN -DM0_ENABLE_DEMO_DATA=0 -DM0_LANG_EN=1 $(FT_CFLAGS) $(LINUX_SRCS) -o $(LINUX_CHECK_EN) $(FT_LDFLAGS) -lz -lm -lpthread -ldl
 
 linux-check-en: $(LINUX_CHECK_EN)
 

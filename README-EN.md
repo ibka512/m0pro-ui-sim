@@ -1,6 +1,6 @@
 # m0pro-ui (English)
 
-An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ingenic X1000E / 64 MB RAM) running on top of stock Linux/Buildroot — keeping the stock **`hciplayer`** audio engine active and leaving the stock **Bluetooth stack** untouched on device *(note: in-UI Bluetooth control wiring via `libbtctl.so`/`bluealsa` is currently WIP; `v0.26` outputs audio via 3.5mm wired only)*.
+An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ingenic X1000E / 64 MB RAM) running on top of stock Linux/Buildroot — keeping the stock **`hciplayer`** audio engine active and leaving the stock **Bluetooth stack** untouched on device *(note: v0.30 wires stock Realtek/BlueZ/`bluealsa` bring-up, `bluetoothctl` scan/connect, and `{mcl-setoutputway\1}` routing — **untested on hardware yet**; codec D-Bus setters & first-time pairing prompt are next)*.
 
 > **Disclaimer**
 > Unofficial hobby project, not affiliated with Shanling. This repository contains **no stock firmware, no private signing keys, no sysroot libraries, and no third-party copyrighted audio**. Flash at your own risk; **delete `m0pro-ui.marker`** on your TF card to revert immediately to the stock UI or Rockbox.
@@ -8,7 +8,8 @@ An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ing
 - **Live Browser Demo (WebAssembly)**: <https://ibka512.github.io/m0pro-ui-sim/>
 - **Prebuilt Binaries (EN & ZH)**: <https://github.com/ibka512/m0pro-ui-sim/releases/latest>
 - **Chinese README & Flashing Guide**: [README.md](README.md) · [FLASHING.md](FLASHING.md) · [Engineering Postmortem (ZH)](docs/POSTMORTEM.md)
-- **Core Memory Footprint**: `1.43 MB` (`1,501,392 B`, strictly `< 1.50 MB`)
+- **Core Memory Footprint**: `1.43 MB` (`1,501,576 B`, strictly `< 1.50 MB`)
+- **Latest Fixes (v0.30)**: Native `240×240` HD cover decoding (reusing `bg_scaled`, streaming box/bilinear resampler + center crop), background `pthread` async cover decoder (latest-request-wins, zero UI stall), and initial real Bluetooth stack wiring (no fake paired devices).
 
 ## Highlights
 - **Top-Title Full-Bleed Now Playing**: unobstructed center cover (tap center for lyrics); tap `Artist · Album` for a 2-card bottom sheet with track counts to browse artist/album.

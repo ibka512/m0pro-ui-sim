@@ -52,6 +52,9 @@ typedef enum {
 typedef void (*m0_power_action_fn)(void *ctx, m0_power_action action);
 typedef bool (*m0_cover_loader_fn)(void *ctx, const char *audio_path,
                                    uint32_t *out_argb, int dst_size);
+/* Optional non-blocking async cover hook: returns 1=ready, 0=pending(retry next tick), -1=none/error */
+typedef int (*m0_cover_async_fn)(void *ctx, const char *audio_path,
+                                 uint32_t *out_argb, int dst_size);
 typedef bool (*m0_reader_load_fn)(void *ctx, int book_idx, const char **out_utf8_text);
 typedef struct {
     const char *title;
@@ -181,6 +184,7 @@ typedef struct {
     /* Active decoded real embedded cover art (JPEG/PNG -> 112x112 ARGB32, ~49 KB) */
     uint32_t real_cover[M0_COVER_SIZE * M0_COVER_SIZE];
     bool real_cover_valid;
+    bool real_cover_pending;
     int real_cover_track;
     m0_theme real_cover_theme;
     /* Preview cover slot for highlighted song in list (debounced, +49 KB, instant open hit) */
@@ -206,10 +210,13 @@ typedef struct {
     bool swipe_prev_valid;
     bool swipe_next_valid;
     int swipe_out_track; /* reuses tab_out_cover as outgoing slide snapshot (0 extra RAM) */
-    /* Pre-scaled 240x240 full-bleed background cache (+225 KB: steady-state blit = single memcpy!) */
+    /* Pre-scaled 240x240 full-bleed background cache (+225 KB: also holds native 240x240 HD cover!) */
     uint32_t bg_scaled[M0_W * M0_H];
     const uint32_t *bg_scaled_src;
     uint32_t bg_scaled_gen;
+    bool bg_hd_valid;
+    int bg_hd_track;
+    int bg_hd_tried_track;
     uint32_t cover_gen;
     bool dirty;
     /* Tiny 7-slot 44x44 LRU thumbnail cache for Play Queue visible rows (52.9 KB total) */
@@ -220,6 +227,8 @@ typedef struct {
     uint32_t qthumb_clock;
     m0_cover_loader_fn cover_loader;
     void *cover_loader_ctx;
+    m0_cover_async_fn cover_async_loader;
+    void *cover_async_ctx;
     const m0_real_catalog *real_catalog;
 
     /* Power actions (two-tap confirmation anti-misclick) */
@@ -304,6 +313,11 @@ typedef struct {
     int bt_paired_idx;    /* -1 or 0..2 */
     bool bt_scanning;
     float bt_scan_timer;
+    bool bt_scan_requested;
+    bool bt_real_active;
+    int bt_dev_count;
+    char bt_dev_names[3][28];
+    char bt_dev_macs[3][18];
     m0_usb_mode usb_mode;
     bool resume_playback;
     int boot_vol_mode;    /* 0=记住上次, 1=固定 30%, 2=固定 50% */
@@ -444,6 +458,7 @@ int m0_ui_track_count(const m0_ui *ui);
 /* Platform hooks for safe power actions & on-demand embedded album artwork decoding. */
 void m0_ui_set_power_callback(m0_ui *ui, m0_power_action_fn cb, void *ctx);
 void m0_ui_set_cover_loader(m0_ui *ui, m0_cover_loader_fn fn, void *ctx);
+void m0_ui_set_async_cover_loader(m0_ui *ui, m0_cover_async_fn fn, void *ctx);
 void m0_ui_set_real_cover(m0_ui *ui, int track_idx, const uint32_t *argb);
 void m0_ui_set_real_catalog(m0_ui *ui, const m0_real_catalog *cat);
 void m0_ui_set_real_books(m0_ui *ui, const m0_reader_book_meta *books, int count,

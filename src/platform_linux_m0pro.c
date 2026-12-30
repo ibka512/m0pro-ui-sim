@@ -2,7 +2,7 @@
  * Shanling M0 Pro Linux platform backend (Route A — stock Buildroot 2014.05).
  *
  * All device paths below were verified read-only from stock system.ubi
- * (see FIRMWARE_NOTES.md):
+ * (see /Users/zhou/Projects/m0pro-os/firmware-research/REPORT.md):
  *   - Display   : /dev/fb0 (240x240 RGB565, FBIOGET_VSCREENINFO)
  *   - Backlight : /sys/class/backlight/pwm-backlight.0/brightness
  *   - LCD state : /sys/devices/platform/jz-fb/debug/get_lcd_state
@@ -34,6 +34,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -455,8 +456,9 @@ static bool hci_fmt_softvolflag(char *out, size_t cap, bool enable_softvol) {
     int n = snprintf(out, cap, "{mcl-softvolflag\\%d}", enable_softvol ? 1 : 0);
     return n > 0 && (size_t)n < cap;
 }
-static bool hci_fmt_outputway(char *out, size_t cap, bool balanced) {
-    int n = snprintf(out, cap, "{mcl-setoutputway\\%d}", balanced ? 1 : 0);
+static bool hci_fmt_outputway(char *out, size_t cap, bool bt_bluealsa) {
+    /* Verified from shanling-play & hciplayer: 0 = wired ALSA, 1 = Bluetooth plug:bluealsa. */
+    int n = snprintf(out, cap, "{mcl-setoutputway\\%d}", bt_bluealsa ? 1 : 0);
     return n > 0 && (size_t)n < cap;
 }
 /* Map UI 5-band EQ (60/230/910/3.6k/14k Hz, -6..+6 dB) to stock hciplayer 10 octave bands
@@ -551,7 +553,7 @@ static inline uint16_t argb32_to_rgb565(uint32_t c) {
  *     -> bind("/tmp/sock_play") -> listen(fd, 1) -> accept()
  *   - hciplayer is the CLIENT: connect("/tmp/sock_play")
  *   - Framing: raw ASCII "{cmd\\payload}" with NO newline, NO length prefix, NO NUL.
- *   See FIRMWARE_NOTES.md for the IPC protocol summary.
+ *   See /Users/zhou/Projects/m0pro-os/firmware-research/HCIPLAYER_IPC.md
  */
 typedef struct {
     int listen_fd;
@@ -1926,6 +1928,247 @@ static void hci_sync_tick(hci_ipc_server *srv,
     }
 }
 
+/* ---- Real M0 Pro Bluetooth Hardware Backend (Stock Bring-up + bluetoothctl + bluealsa) ----
+ * Verified verbatim from /usr/bin/shanling-play & /usr/bin/usbdacbtplay inside system.ubi:
+ *   Bring-up : axp2101_aldo1 -> rtk_hciattach -n -s 115200 ttyS0 rtk_h5 & -> bluetoothd -nd &
+ *              -> hciconfig hci0 reset / sspmode 1 / noauth -> bluealsa &
+ *   Tx route : write /mnt/data/asound.conf + bluetoothctl connect <MAC> + {mcl-setoutputway\1}
+ *   Rx route : {mcl-setoutputway\0} + usbdacbtplay plug:bluealsa 44100 &
+ *   Teardown : {mcl-setoutputway\0} + killall -9 usbdacbtplay bluealsa bluetoothd rtk_hciattach
+ * Never invokes undocumented libbtctl.so structs to avoid MIPS32 segfaults. */
+static bool bt_is_valid_mac(const char *mac) {
+    if (!mac) return false;
+    for (int i = 0; i < 17; i++) {
+        unsigned char c = (unsigned char)mac[i];
+        if (i % 3 == 2) {
+            if (c != ':') return false;
+        } else {
+            bool hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+            if (!hex) return false;
+        }
+    }
+    return mac[17] == '\0';
+}
+
+static bool bt_format_asound_conf(char *out, size_t cap, const char *mac) {
+    if (!out || cap == 0 || !bt_is_valid_mac(mac)) return false;
+    int n = snprintf(out, cap,
+                     "defaults.bluealsa{\n"
+                     "interface \"hci0\"\n"
+                     "device \"%s\"\n"
+                     "profile \"a2dp\"\n"
+                     "}\n",
+                     mac);
+    return n > 0 && (size_t)n < cap;
+}
+
+static int bt_parse_bluetoothctl_devices(const char *text,
+                                         char names[][28],
+                                         char macs[][18],
+                                         int max_devs) {
+    if (!text || !names || !macs || max_devs <= 0) return 0;
+    int found = 0;
+    const char *p = text;
+    while (*p && found < max_devs) {
+        const char *eol = p;
+        while (*eol && *eol != '\n' && *eol != '\r') eol++;
+        /* Strip ANSI escape sequences into clean line buffer */
+        char line[160];
+        size_t li = 0;
+        for (const char *s = p; s < eol && li + 1 < sizeof(line); s++) {
+            if (*s == '\x1b' && s + 1 < eol && s[1] == '[') {
+                s += 2;
+                while (s < eol && !((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z'))) s++;
+                continue;
+            }
+            if ((unsigned char)*s >= 0x20 || *s == '\t') line[li++] = *s;
+        }
+        line[li] = '\0';
+        const char *tag = strstr(line, "Device ");
+        if (tag) {
+            const char *macp = tag + 7;
+            if (strlen(macp) >= 17) {
+                char mac[18];
+                memcpy(mac, macp, 17);
+                mac[17] = '\0';
+                if (bt_is_valid_mac(mac)) {
+                    bool dup = false;
+                    for (int k = 0; k < found; k++) {
+                        if (strcasecmp(macs[k], mac) == 0) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        const char *np = macp + 17;
+                        while (*np == ' ' || *np == '\t') np++;
+                        size_t nlen = strlen(np);
+                        while (nlen > 0 && (np[nlen - 1] == ' ' || np[nlen - 1] == '\t')) nlen--;
+                        memcpy(macs[found], mac, 18);
+                        if (nlen == 0) {
+                            snprintf(names[found], 28, "%s", mac);
+                        } else {
+                            if (nlen >= 28) nlen = 27;
+                            memcpy(names[found], np, nlen);
+                            names[found][nlen] = '\0';
+                        }
+                        found++;
+                    }
+                }
+            }
+        }
+        p = (*eol == '\0') ? eol : (eol + 1);
+    }
+    return found;
+}
+
+typedef struct {
+    bool stack_up;
+    bool rx_running;
+    int last_mode;
+    int last_codec;
+    int last_paired_idx;
+    char connected_mac[18];
+} m0_bt_sync_state;
+
+#if !defined(M0_PLATFORM_DRYRUN)
+static void bt_hw_load_devices_from_tmp(m0_ui *ui) {
+    FILE *fp = fopen("/tmp/m0_bt_devs.txt", "rb");
+    if (!fp) return;
+    char buf[4096];
+    size_t got = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[got] = '\0';
+    char names[3][28];
+    char macs[3][18];
+    int cnt = bt_parse_bluetoothctl_devices(buf, names, macs, 3);
+    ui->bt_real_active = true;
+    ui->bt_dev_count = cnt;
+    for (int i = 0; i < 3; i++) {
+        if (i < cnt) {
+            memcpy(ui->bt_dev_names[i], names[i], sizeof(ui->bt_dev_names[i]));
+            memcpy(ui->bt_dev_macs[i], macs[i], sizeof(ui->bt_dev_macs[i]));
+        } else {
+            ui->bt_dev_names[i][0] = '\0';
+            ui->bt_dev_macs[i][0] = '\0';
+        }
+    }
+    if (ui->bt_paired_idx >= cnt) ui->bt_paired_idx = -1;
+    ui->dirty = true;
+}
+
+static void bt_hw_start_stack(m0_bt_sync_state *bt) {
+    if (bt->stack_up) return;
+    fprintf(stdout, "[BT] bringing up stock Realtek + BlueZ + bluealsa stack\n");
+    (void)system("amixer sset 'axp2101_aldo1' on >/dev/null 2>&1 || true");
+    (void)system("pidof rtk_hciattach >/dev/null 2>&1 || (rtk_hciattach -n -s 115200 ttyS0 rtk_h5 >/dev/null 2>&1 &)");
+    (void)system("pidof bluetoothd >/dev/null 2>&1 || (bluetoothd -nd >/dev/null 2>&1 &)");
+    (void)system("sleep 1; hciconfig hci0 reset >/dev/null 2>&1; hciconfig -a hci0 sspmode 1 >/dev/null 2>&1; hciconfig -a hci0 noauth >/dev/null 2>&1; pidof bluealsa >/dev/null 2>&1 || (bluealsa >/dev/null 2>&1 &)");
+    bt->stack_up = true;
+}
+
+static void bt_hw_stop_stack(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt) {
+    char cmd[48];
+    if (srv && srv->client_fd >= 0) {
+        if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
+        if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
+    }
+    if (bt->stack_up || bt->rx_running) {
+        fprintf(stdout, "[BT] tearing down bluealsa/bluetoothd/rtk_hciattach -> wired 3.5mm\n");
+        (void)system("killall -9 usbdacbtplay bluealsa bluetoothd rtk_hciattach >/dev/null 2>&1; rm -rf /var/run/bluealsa");
+    }
+    bt->stack_up = false;
+    bt->rx_running = false;
+    bt->connected_mac[0] = '\0';
+    bt->last_paired_idx = -1;
+    (void)ui;
+}
+
+static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt) {
+    char cmd[128];
+    const char *mac = (ui->bt_paired_idx >= 0 && ui->bt_paired_idx < ui->bt_dev_count)
+                          ? ui->bt_dev_macs[ui->bt_paired_idx]
+                          : "";
+    if (!bt_is_valid_mac(mac)) return;
+
+    if (ui->bt_mode == M0_BT_TX) {
+        if (bt->rx_running) {
+            (void)system("killall -9 usbdacbtplay >/dev/null 2>&1");
+            bt->rx_running = false;
+        }
+        char acfg[192];
+        if (bt_format_asound_conf(acfg, sizeof(acfg), mac)) {
+            FILE *fp = fopen("/mnt/data/asound.conf", "w");
+            if (fp) {
+                (void)fputs(acfg, fp);
+                fclose(fp);
+            }
+        }
+        snprintf(cmd, sizeof(cmd), "printf 'connect %s\\nquit\\n' | bluetoothctl >/dev/null 2>&1 &", mac);
+        (void)system(cmd);
+        if (srv && srv->client_fd >= 0) {
+            if (hci_fmt_softvolflag(cmd, sizeof(cmd), true)) (void)hci_ipc_send_cmd(srv, cmd, true);
+            if (hci_fmt_outputway(cmd, sizeof(cmd), true)) (void)hci_ipc_send_cmd(srv, cmd, true);
+        }
+        snprintf(bt->connected_mac, sizeof(bt->connected_mac), "%s", mac);
+        fprintf(stdout, "[BT] Tx route -> %s (outputway=1 plug:bluealsa)\n", mac);
+    } else {
+        if (srv && srv->client_fd >= 0) {
+            if (hci_fmt_stop(cmd, sizeof(cmd))) (void)hci_ipc_send_cmd(srv, cmd, true);
+            if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
+            if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
+        }
+        snprintf(cmd, sizeof(cmd), "printf 'connect %s\\nquit\\n' | bluetoothctl >/dev/null 2>&1 &", mac);
+        (void)system(cmd);
+        if (!bt->rx_running) {
+            (void)system("usbdacbtplay plug:bluealsa 44100 >/dev/null 2>&1 &");
+            bt->rx_running = true;
+        }
+        snprintf(bt->connected_mac, sizeof(bt->connected_mac), "%s", mac);
+        fprintf(stdout, "[BT] Rx route <- %s (usbdacbtplay plug:bluealsa 44100)\n", mac);
+    }
+}
+
+static void bt_sync_tick(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt) {
+    if (ui->bt_scan_requested) {
+        ui->bt_scan_requested = false;
+        bt_hw_start_stack(bt);
+        (void)system("(printf 'scan on\\n'; sleep 4; printf 'paired-devices\\ndevices\\nquit\\n') | bluetoothctl > /tmp/m0_bt_devs.txt 2>&1");
+        bt_hw_load_devices_from_tmp(ui);
+        ui->bt_scanning = false;
+        ui->bt_scan_timer = 0.0f;
+        if (ui->bt_dev_count > 0) {
+            snprintf(ui->toast_text, sizeof(ui->toast_text), "发现 %d 台蓝牙设备", ui->bt_dev_count);
+        } else {
+            snprintf(ui->toast_text, sizeof(ui->toast_text), "未发现蓝牙设备");
+        }
+        ui->toast_timer = 2.0f;
+        ui->dirty = true;
+    }
+
+    if (!ui->bt_enabled) {
+        if (bt->stack_up || bt->rx_running) {
+            bt_hw_stop_stack(srv, ui, st, bt);
+        }
+        return;
+    }
+
+    if (!bt->stack_up) {
+        bt_hw_start_stack(bt);
+        (void)system("printf 'paired-devices\\nquit\\n' | bluetoothctl > /tmp/m0_bt_devs.txt 2>&1");
+        bt_hw_load_devices_from_tmp(ui);
+    }
+
+    if ((int)ui->bt_codec != bt->last_codec) {
+        bt->last_codec = (int)ui->bt_codec;
+        fprintf(stdout, "[BT] codec=%d selected (libbtctl D-Bus setter pending struct check)\n", bt->last_codec);
+    }
+
+    if ((int)ui->bt_mode != bt->last_mode || ui->bt_paired_idx != bt->last_paired_idx) {
+        bt->last_mode = (int)ui->bt_mode;
+        bt->last_paired_idx = ui->bt_paired_idx;
+        bt_hw_apply_route(srv, ui, st, bt);
+    }
+}
+#endif
+
 /* ---- Power Off / Safe Reboot to Rockbox (never writes 0x1a1a recovery magic) ---- */
 typedef struct {
     const char *state_path;
@@ -1989,24 +2232,192 @@ static void m0_jpeg_error_exit(void *cinfo) {
     longjmp(w->jmp, 1);
 }
 
-static void downsample_rgb_row_to_argb(const uint8_t *row, int src_w, int comps,
-                                       int dst_size, uint32_t *dst_row) {
-    int crop = src_w;
-    int x0 = 0;
-    for (int dx = 0; dx < dst_size; dx++) {
-        int sx = x0 + (dx * crop) / dst_size;
-        if (sx >= src_w) sx = src_w - 1;
-        const uint8_t *p = row + sx * comps;
-        uint32_t r = p[0];
-        uint32_t g = (comps >= 3) ? p[1] : p[0];
-        uint32_t b = (comps >= 3) ? p[2] : p[0];
-        if (comps == 4 && p[3] < 255u) {
-            uint32_t a = p[3];
-            r = (r * a + 127u) / 255u;
-            g = (g * a + 127u) / 255u;
-            b = (b * a + 127u) / 255u;
+/* Streaming center-square-crop resampler:
+ * - Downscale (crop >= dst_size): pure integer box/area accumulator (crisp anti-aliased text/lines!)
+ * - Upscale   (crop <  dst_size): pure integer Q8 bilinear interpolation (smooth, no blockiness!)
+ * Only uses a few KB of temporary row buffers — safe on 64 MB RAM X1000E. */
+typedef struct {
+    int src_w;
+    int src_h;
+    int comps;
+    int dst_size;
+    int crop;
+    int x0;
+    int y0;
+    int upscale;
+    int cur_dy;
+    uint32_t *acc_rgb;   /* dst_size * 3 (downscale) */
+    uint32_t *acc_cnt;   /* dst_size (downscale) */
+    uint8_t *row_prev;   /* dst_size * 3 (upscale) */
+    uint8_t *row_cur;    /* dst_size * 3 (upscale) */
+    int prev_sy;
+    int cur_sy;
+    uint32_t *out_argb;
+} m0_cover_resampler;
+
+static void resampler_sample_pixel(const uint8_t *row, int sx, int comps,
+                                   uint32_t *or_, uint32_t *og_, uint32_t *ob_) {
+    const uint8_t *p = row + sx * comps;
+    uint32_t r = p[0];
+    uint32_t g = (comps >= 3) ? p[1] : p[0];
+    uint32_t b = (comps >= 3) ? p[2] : p[0];
+    if (comps == 4 && p[3] < 255u) {
+        uint32_t a = p[3];
+        r = (r * a + 127u) / 255u;
+        g = (g * a + 127u) / 255u;
+        b = (b * a + 127u) / 255u;
+    }
+    *or_ = r; *og_ = g; *ob_ = b;
+}
+
+static bool resampler_init(m0_cover_resampler *rs, int src_w, int src_h, int comps,
+                           int dst_size, uint32_t *out_argb) {
+    memset(rs, 0, sizeof(*rs));
+    if (src_w <= 0 || src_h <= 0 || dst_size <= 0 || !out_argb) return false;
+    rs->src_w = src_w;
+    rs->src_h = src_h;
+    rs->comps = comps;
+    rs->dst_size = dst_size;
+    rs->crop = (src_w < src_h) ? src_w : src_h;
+    rs->x0 = (src_w - rs->crop) / 2;
+    rs->y0 = (src_h - rs->crop) / 2;
+    rs->upscale = (rs->crop < dst_size) ? 1 : 0;
+    rs->cur_dy = 0;
+    rs->prev_sy = -1;
+    rs->cur_sy = -1;
+    rs->out_argb = out_argb;
+    if (rs->upscale) {
+        rs->row_prev = (uint8_t *)calloc((size_t)dst_size * 3u, 1u);
+        rs->row_cur = (uint8_t *)calloc((size_t)dst_size * 3u, 1u);
+        if (!rs->row_prev || !rs->row_cur) {
+            free(rs->row_prev); free(rs->row_cur);
+            memset(rs, 0, sizeof(*rs));
+            return false;
         }
-        dst_row[dx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    } else {
+        rs->acc_rgb = (uint32_t *)calloc((size_t)dst_size * 3u, sizeof(uint32_t));
+        rs->acc_cnt = (uint32_t *)calloc((size_t)dst_size, sizeof(uint32_t));
+        if (!rs->acc_rgb || !rs->acc_cnt) {
+            free(rs->acc_rgb); free(rs->acc_cnt);
+            memset(rs, 0, sizeof(*rs));
+            return false;
+        }
+    }
+    return true;
+}
+
+static void resampler_free(m0_cover_resampler *rs) {
+    free(rs->acc_rgb);
+    free(rs->acc_cnt);
+    free(rs->row_prev);
+    free(rs->row_cur);
+    memset(rs, 0, sizeof(*rs));
+}
+
+static void resampler_flush_downscale_row(m0_cover_resampler *rs, int dy) {
+    uint32_t *drow = rs->out_argb + dy * rs->dst_size;
+    for (int dx = 0; dx < rs->dst_size; dx++) {
+        uint32_t cnt = rs->acc_cnt[dx];
+        if (cnt == 0) cnt = 1;
+        uint32_t r = (rs->acc_rgb[dx * 3 + 0] + cnt / 2u) / cnt;
+        uint32_t g = (rs->acc_rgb[dx * 3 + 1] + cnt / 2u) / cnt;
+        uint32_t b = (rs->acc_rgb[dx * 3 + 2] + cnt / 2u) / cnt;
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+        drow[dx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        rs->acc_rgb[dx * 3 + 0] = 0;
+        rs->acc_rgb[dx * 3 + 1] = 0;
+        rs->acc_rgb[dx * 3 + 2] = 0;
+        rs->acc_cnt[dx] = 0;
+    }
+}
+
+static void resampler_horiz_bilinear(const m0_cover_resampler *rs, const uint8_t *row, uint8_t *dst_rgb) {
+    int max_x = rs->crop - 1;
+    for (int dx = 0; dx < rs->dst_size; dx++) {
+        int q8 = (rs->dst_size > 1) ? ((dx * max_x * 256) / (rs->dst_size - 1)) : 0;
+        int lx = q8 >> 8;
+        int fx = q8 & 255;
+        int lx1 = (lx < max_x) ? (lx + 1) : lx;
+        uint32_t r0, g0, b0, r1, g1, b1;
+        resampler_sample_pixel(row, rs->x0 + lx, rs->comps, &r0, &g0, &b0);
+        resampler_sample_pixel(row, rs->x0 + lx1, rs->comps, &r1, &g1, &b1);
+        int ifx = 256 - fx;
+        dst_rgb[dx * 3 + 0] = (uint8_t)((r0 * (uint32_t)ifx + r1 * (uint32_t)fx + 128u) >> 8);
+        dst_rgb[dx * 3 + 1] = (uint8_t)((g0 * (uint32_t)ifx + g1 * (uint32_t)fx + 128u) >> 8);
+        dst_rgb[dx * 3 + 2] = (uint8_t)((b0 * (uint32_t)ifx + b1 * (uint32_t)fx + 128u) >> 8);
+    }
+}
+
+static void resampler_push_row(m0_cover_resampler *rs, int sy, const uint8_t *row) {
+    if (!rs->out_argb || rs->cur_dy >= rs->dst_size) return;
+    if (sy < rs->y0 || sy >= rs->y0 + rs->crop) return;
+    int cy = sy - rs->y0;
+    if (!rs->upscale) {
+        int target_dy = (cy * rs->dst_size) / rs->crop;
+        if (target_dy >= rs->dst_size) target_dy = rs->dst_size - 1;
+        if (target_dy > rs->cur_dy) {
+            resampler_flush_downscale_row(rs, rs->cur_dy);
+            rs->cur_dy++;
+            while (rs->cur_dy < target_dy) {
+                /* Guard for rounding gaps (never hits in downscale, keeps output gap-free) */
+                memcpy(rs->out_argb + rs->cur_dy * rs->dst_size,
+                       rs->out_argb + (rs->cur_dy - 1) * rs->dst_size,
+                       (size_t)rs->dst_size * sizeof(uint32_t));
+                rs->cur_dy++;
+            }
+        }
+        /* Horizontal area/box average across [sx0, sx1) covering each dst column (32-bit fast on MIPS32r2) */
+        for (int dx = 0; dx < rs->dst_size; dx++) {
+            int sx0 = rs->x0 + (dx * rs->crop) / rs->dst_size;
+            int sx1 = rs->x0 + ((dx + 1) * rs->crop) / rs->dst_size;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > rs->x0 + rs->crop) sx1 = rs->x0 + rs->crop;
+            for (int sx = sx0; sx < sx1; sx++) {
+                uint32_t r, g, b;
+                resampler_sample_pixel(row, sx, rs->comps, &r, &g, &b);
+                rs->acc_rgb[dx * 3 + 0] += r;
+                rs->acc_rgb[dx * 3 + 1] += g;
+                rs->acc_rgb[dx * 3 + 2] += b;
+                rs->acc_cnt[dx]++;
+            }
+        }
+        if (cy == rs->crop - 1 && rs->cur_dy < rs->dst_size) {
+            resampler_flush_downscale_row(rs, rs->cur_dy);
+            rs->cur_dy++;
+        }
+    } else {
+        /* Upscale streaming Q8 bilinear */
+        if (rs->cur_sy < 0) {
+            resampler_horiz_bilinear(rs, row, rs->row_cur);
+            memcpy(rs->row_prev, rs->row_cur, (size_t)rs->dst_size * 3u);
+            rs->prev_sy = cy;
+            rs->cur_sy = cy;
+        } else {
+            memcpy(rs->row_prev, rs->row_cur, (size_t)rs->dst_size * 3u);
+            rs->prev_sy = rs->cur_sy;
+            resampler_horiz_bilinear(rs, row, rs->row_cur);
+            rs->cur_sy = cy;
+        }
+        int max_y = rs->crop - 1;
+        while (rs->cur_dy < rs->dst_size) {
+            int q8 = (rs->dst_size > 1) ? ((rs->cur_dy * max_y * 256) / (rs->dst_size - 1)) : 0;
+            int ly = q8 >> 8;
+            int fy = q8 & 255;
+            if (ly >= rs->cur_sy && cy < max_y) break;
+            int ify = 256 - fy;
+            const uint8_t *r0 = (ly < rs->prev_sy) ? rs->row_prev : ((ly == rs->prev_sy) ? rs->row_prev : rs->row_cur);
+            const uint8_t *r1 = (ly + 1 <= rs->prev_sy) ? rs->row_prev : rs->row_cur;
+            uint32_t *drow = rs->out_argb + rs->cur_dy * rs->dst_size;
+            for (int dx = 0; dx < rs->dst_size; dx++) {
+                uint32_t r = ((uint32_t)r0[dx * 3 + 0] * (uint32_t)ify + (uint32_t)r1[dx * 3 + 0] * (uint32_t)fy + 128u) >> 8;
+                uint32_t g = ((uint32_t)r0[dx * 3 + 1] * (uint32_t)ify + (uint32_t)r1[dx * 3 + 1] * (uint32_t)fy + 128u) >> 8;
+                uint32_t b = ((uint32_t)r0[dx * 3 + 2] * (uint32_t)ify + (uint32_t)r1[dx * 3 + 2] * (uint32_t)fy + 128u) >> 8;
+                drow[dx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+            rs->cur_dy++;
+        }
     }
 }
 
@@ -2039,7 +2450,7 @@ static bool decode_jpeg_mem_dlopen(const uint8_t *data, size_t len, uint32_t *ou
 #if !defined(__mips__)
     /* Machine-verified struct offsets below are exact for M0 Pro MIPS32 O32 libjpeg.so.7.0.0. */
     (void)data; (void)len; (void)out_argb; (void)dst_size;
-    (void)m0_jpeg_error_exit; (void)downsample_rgb_row_to_argb;
+    (void)m0_jpeg_error_exit;
     (void)fn_std_err; (void)fn_create; (void)fn_destroy; (void)fn_stdio_src;
     (void)fn_read_hdr; (void)fn_start; (void)fn_read_scan; (void)fn_finish;
     return false;
@@ -2111,21 +2522,25 @@ static bool decode_jpeg_mem_dlopen(const uint8_t *data, size_t len, uint32_t *ou
         return false;
     }
 
-    uint32_t next_dy = 0;
+    m0_cover_resampler rs;
+    if (!resampler_init(&rs, (int)ow, (int)oh, oc, dst_size, out_argb)) {
+        free(jbuf);
+        fn_destroy(cinfo);
+        fclose(fp);
+        return false;
+    }
     for (uint32_t sy = 0; sy < oh; sy++) {
         uint8_t *rp = jbuf;
         if (fn_read_scan(cinfo, &rp, 1) != 1) break;
-        while (next_dy < (uint32_t)dst_size && (next_dy * oh) / (uint32_t)dst_size == sy) {
-            downsample_rgb_row_to_argb(jbuf, (int)ow, oc, dst_size,
-                                       out_argb + next_dy * (uint32_t)dst_size);
-            next_dy++;
-        }
+        resampler_push_row(&rs, (int)sy, jbuf);
     }
+    bool ok_rows = (rs.cur_dy > 0);
+    resampler_free(&rs);
     free(jbuf);
     (void)fn_finish(cinfo);
     fn_destroy(cinfo);
     fclose(fp);
-    return next_dy > 0;
+    return ok_rows;
 #endif
 }
 
@@ -2251,18 +2666,21 @@ static bool decode_png_mem_dlopen(const uint8_t *data, size_t len, uint32_t *out
         fn_destroy(&png, &info, NULL);
         return false;
     }
-    uint32_t next_dy = 0;
+    m0_cover_resampler rs;
+    if (!resampler_init(&rs, (int)w, (int)h, 4, dst_size, out_argb)) {
+        free(pbuf);
+        fn_destroy(&png, &info, NULL);
+        return false;
+    }
     for (uint32_t sy = 0; sy < h; sy++) {
         fn_read_row(png, pbuf, NULL);
-        while (next_dy < (uint32_t)dst_size && (next_dy * h) / (uint32_t)dst_size == sy) {
-            downsample_rgb_row_to_argb(pbuf, (int)w, 4, dst_size,
-                                       out_argb + next_dy * (uint32_t)dst_size);
-            next_dy++;
-        }
+        resampler_push_row(&rs, (int)sy, pbuf);
     }
+    bool ok_rows = (rs.cur_dy > 0);
+    resampler_free(&rs);
     free(pbuf);
     fn_destroy(&png, &info, NULL);
-    return next_dy > 0;
+    return ok_rows;
 }
 
 static bool dummy_queue_cover_loader(void *ctx, const char *path, uint32_t *out, int dst_size) {
@@ -2625,6 +3043,326 @@ static void hw_close(linux_hw *hw) {
     for (int i = 0; i < hw->ev_count; i++) close(hw->ev_fds[i]);
 }
 #endif
+
+static bool dummy_hd_stripe_cover_loader(void *ctx, const char *path, uint32_t *out, int dst_size) {
+    int *last_sz = (int *)ctx;
+    (void)path;
+    if (!out || dst_size <= 0) return false;
+    if (last_sz) *last_sz = dst_size;
+    /* Crisp 1px vertical stripes at native resolution to prove 240x240 is NOT crushed to 112x112 */
+    for (int y = 0; y < dst_size; y++) {
+        for (int x = 0; x < dst_size; x++) {
+            out[y * dst_size + x] = ((x & 1) == 0) ? 0xFFF0F0F0u : 0xFF101010u;
+        }
+    }
+    return true;
+}
+
+static bool test_hd_cover_and_resampler(m0_font_provider font) {
+    /* 1) Box downscale averages high-frequency black/white columns instead of nearest-neighbor aliasing */
+    uint32_t *out240 = (uint32_t *)calloc((size_t)M0_W * (size_t)M0_H, sizeof(uint32_t));
+    uint8_t *row480 = (uint8_t *)malloc(480u * 3u);
+    if (!out240 || !row480) { free(out240); free(row480); return false; }
+    for (int x = 0; x < 480; x++) {
+        uint8_t v = ((x & 1) == 0) ? 240u : 20u;
+        row480[x * 3 + 0] = v; row480[x * 3 + 1] = v; row480[x * 3 + 2] = v;
+    }
+    m0_cover_resampler rs;
+    bool ok = resampler_init(&rs, 480, 480, 3, M0_W, out240);
+    if (ok) {
+        for (int sy = 0; sy < 480; sy++) resampler_push_row(&rs, sy, row480);
+        uint32_t rmid = (out240[120 * M0_W + 120] >> 16) & 0xFFu;
+        ok = (rs.cur_dy == M0_H) && (rmid >= 120u && rmid <= 140u); /* avg of 240 and 20 = 130 */
+        resampler_free(&rs);
+    }
+    free(row480);
+
+    /* 2) Center-square crop on non-square 320x160 image: left/right 80px red bars cropped away */
+    if (ok) {
+        uint8_t *row320 = (uint8_t *)malloc(320u * 3u);
+        if (!row320) ok = false;
+        else {
+            for (int x = 0; x < 320; x++) {
+                bool in_mid = (x >= 80 && x < 240);
+                row320[x * 3 + 0] = in_mid ? 10u : 250u;
+                row320[x * 3 + 1] = in_mid ? 200u : 10u;
+                row320[x * 3 + 2] = in_mid ? 30u : 10u;
+            }
+            ok = resampler_init(&rs, 320, 160, 3, M0_W, out240);
+            if (ok) {
+                for (int sy = 0; sy < 160; sy++) resampler_push_row(&rs, sy, row320);
+                uint32_t c0 = out240[120 * M0_W + 0];
+                uint32_t g0 = (c0 >> 8) & 0xFFu;
+                uint32_t r0 = (c0 >> 16) & 0xFFu;
+                ok = (rs.cur_dy == M0_H) && (g0 > 180u && r0 < 30u);
+                resampler_free(&rs);
+            }
+            free(row320);
+        }
+    }
+    /* 3) Bilinear upscale 100x100 -> 240x240 smooth gradient without OOB */
+    if (ok) {
+        uint8_t *row100 = (uint8_t *)malloc(100u * 3u);
+        if (!row100) ok = false;
+        else {
+            ok = resampler_init(&rs, 100, 100, 3, M0_W, out240);
+            if (ok) {
+                for (int sy = 0; sy < 100; sy++) {
+                    for (int x = 0; x < 100; x++) {
+                        uint8_t v = (uint8_t)((x * 255) / 99);
+                        row100[x * 3 + 0] = v;
+                        row100[x * 3 + 1] = (uint8_t)((sy * 255) / 99);
+                        row100[x * 3 + 2] = 128u;
+                    }
+                    resampler_push_row(&rs, sy, row100);
+                }
+                uint32_t c_tl = out240[0];
+                uint32_t c_br = out240[(M0_H - 1) * M0_W + (M0_W - 1)];
+                ok = (rs.cur_dy == M0_H) &&
+                     (((c_tl >> 16) & 0xFFu) < 5u) && (((c_tl >> 8) & 0xFFu) < 5u) &&
+                     (((c_br >> 16) & 0xFFu) > 250u) && (((c_br >> 8) & 0xFFu) > 250u);
+                resampler_free(&rs);
+            }
+            free(row100);
+        }
+    }
+    free(out240);
+
+    /* 4) UI loads native 240x240 directly into bg_scaled and preserves crisp 1px stripes */
+    if (ok) {
+        static const char *const paths[1] = {"/tmp/hd_dummy.flac"};
+        int last_sz = 0;
+        m0_ui_init(&g_ui, font);
+        m0_ui_set_cover_loader(&g_ui, dummy_hd_stripe_cover_loader, &last_sz);
+        m0_ui_load_real_tracks(&g_ui, paths, 1);
+        int r_even = (int)((g_ui.bg_scaled[120 * M0_W + 100] >> 16) & 0xFFu);
+        int r_odd  = (int)((g_ui.bg_scaled[120 * M0_W + 101] >> 16) & 0xFFu);
+        ok = (last_sz == M0_W) && g_ui.bg_hd_valid && (g_ui.bg_hd_track == 0) &&
+             (r_even > 220 && r_odd < 30);
+        m0_ui_set_cover_loader(&g_ui, NULL, NULL);
+    }
+    return ok;
+}
+
+/* ---- Async Single-Worker Cover Decoder (zero UI frame stall, latest-request-wins) ---- */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t thread;
+    bool started;
+    bool quit;
+    bool has_req;
+    uint32_t req_gen;
+    char req_path[512];
+    int req_size;
+    bool has_res;
+    bool res_ok;
+    uint32_t res_gen;
+    char res_path[512];
+    int res_size;
+    uint32_t res_px[M0_W * M0_H];
+    bool (*decode_fn)(void *, const char *, uint32_t *, int);
+    void *decode_ctx;
+} m0_async_cover;
+
+static void *m0_async_cover_worker(void *arg) {
+    m0_async_cover *ac = (m0_async_cover *)arg;
+    static uint32_t scratch[M0_W * M0_H];
+    for (;;) {
+        char path[512];
+        int dst_size = 0;
+        uint32_t gen = 0;
+        pthread_mutex_lock(&ac->mu);
+        while (!ac->quit && !ac->has_req) {
+            pthread_cond_wait(&ac->cv, &ac->mu);
+        }
+        if (ac->quit) {
+            pthread_mutex_unlock(&ac->mu);
+            return NULL;
+        }
+        memcpy(path, ac->req_path, sizeof(path));
+        dst_size = ac->req_size;
+        gen = ac->req_gen;
+        ac->has_req = false;
+        pthread_mutex_unlock(&ac->mu);
+
+        bool ok = false;
+        if (dst_size > 0 && dst_size <= M0_W && ac->decode_fn) {
+            ok = ac->decode_fn(ac->decode_ctx, path, scratch, dst_size);
+        }
+
+        pthread_mutex_lock(&ac->mu);
+        if (gen == ac->req_gen) {
+            size_t npx = (dst_size > 0 && dst_size <= M0_W) ? ((size_t)dst_size * (size_t)dst_size) : 0u;
+            if (ok && npx > 0) memcpy(ac->res_px, scratch, npx * sizeof(uint32_t));
+            memcpy(ac->res_path, path, sizeof(ac->res_path));
+            ac->res_size = dst_size;
+            ac->res_ok = ok;
+            ac->res_gen = gen;
+            ac->has_res = true;
+        }
+        pthread_mutex_unlock(&ac->mu);
+    }
+}
+
+static bool m0_async_cover_start(m0_async_cover *ac,
+                                 bool (*decode_fn)(void *, const char *, uint32_t *, int),
+                                 void *decode_ctx) {
+    memset(ac, 0, sizeof(*ac));
+    ac->decode_fn = decode_fn;
+    ac->decode_ctx = decode_ctx;
+    if (pthread_mutex_init(&ac->mu, NULL) != 0) return false;
+    if (pthread_cond_init(&ac->cv, NULL) != 0) {
+        pthread_mutex_destroy(&ac->mu);
+        return false;
+    }
+    if (pthread_create(&ac->thread, NULL, m0_async_cover_worker, ac) != 0) {
+        pthread_cond_destroy(&ac->cv);
+        pthread_mutex_destroy(&ac->mu);
+        return false;
+    }
+    ac->started = true;
+    return true;
+}
+
+static void m0_async_cover_stop(m0_async_cover *ac) {
+    if (!ac || !ac->started) return;
+    pthread_mutex_lock(&ac->mu);
+    ac->quit = true;
+    pthread_cond_signal(&ac->cv);
+    pthread_mutex_unlock(&ac->mu);
+    pthread_join(ac->thread, NULL);
+    pthread_cond_destroy(&ac->cv);
+    pthread_mutex_destroy(&ac->mu);
+    ac->started = false;
+}
+
+/* Returns 1=ready (copied into out_argb), 0=pending, -1=confirmed no art/error */
+static int m0_async_cover_poll(void *ctx, const char *audio_path, uint32_t *out_argb, int dst_size) {
+    m0_async_cover *ac = (m0_async_cover *)ctx;
+    if (!ac || !ac->started || !audio_path || !audio_path[0] || !out_argb ||
+        dst_size <= 0 || dst_size > M0_W) {
+        return -1;
+    }
+    int rc = 0;
+    pthread_mutex_lock(&ac->mu);
+    if (ac->has_res && ac->res_gen == ac->req_gen && ac->res_size == dst_size &&
+        strcmp(ac->res_path, audio_path) == 0) {
+        if (ac->res_ok) {
+            memcpy(out_argb, ac->res_px, (size_t)dst_size * (size_t)dst_size * sizeof(uint32_t));
+            rc = 1;
+        } else {
+            rc = -1;
+        }
+        ac->has_res = false;
+    } else if (ac->req_size != dst_size || strcmp(ac->req_path, audio_path) != 0) {
+        ac->req_gen++;
+        snprintf(ac->req_path, sizeof(ac->req_path), "%s", audio_path);
+        ac->req_size = dst_size;
+        ac->has_req = true;
+        ac->has_res = false;
+        pthread_cond_signal(&ac->cv);
+        rc = 0;
+    }
+    pthread_mutex_unlock(&ac->mu);
+    return rc;
+}
+
+static bool test_async_decode_cb(void *ctx, const char *path, uint32_t *out, int dst_size) {
+    int *calls = (int *)ctx;
+    if (calls) (*calls)++;
+    if (!path || !out || dst_size <= 0) return false;
+    if (strstr(path, "noart")) return false;
+    uint32_t col = strstr(path, "track_B") ? 0xFF10E040u : 0xFFE02010u;
+    int total = dst_size * dst_size;
+    for (int i = 0; i < total; i++) out[i] = col;
+    return true;
+}
+
+static bool test_async_cover_state_machine(m0_font_provider font) {
+    static m0_async_cover ac;
+    int calls = 0;
+    if (!m0_async_cover_start(&ac, test_async_decode_cb, &calls)) return false;
+
+    static uint32_t out[M0_W * M0_H];
+    int r1 = m0_async_cover_poll(&ac, "/tmp/track_A.flac", out, M0_W);
+    int r2 = m0_async_cover_poll(&ac, "/tmp/track_B.flac", out, M0_W);
+    int r_b = 0;
+    for (int i = 0; i < 200 && r_b == 0; i++) {
+        struct timespec nap = {0, 2000000L};
+        (void)nanosleep(&nap, NULL);
+        r_b = m0_async_cover_poll(&ac, "/tmp/track_B.flac", out, M0_W);
+    }
+    bool ok = (r1 == 0) && (r2 == 0) && (r_b == 1) && (out[0] == 0xFF10E040u);
+
+    if (ok) {
+        int r_no = m0_async_cover_poll(&ac, "/tmp/noart.flac", out, M0_W);
+        for (int i = 0; i < 200 && r_no == 0; i++) {
+            struct timespec nap = {0, 2000000L};
+            (void)nanosleep(&nap, NULL);
+            r_no = m0_async_cover_poll(&ac, "/tmp/noart.flac", out, M0_W);
+        }
+        ok = (r_no == -1);
+    }
+
+    if (ok) {
+        static const char *const paths[1] = {"/tmp/track_B.flac"};
+        m0_ui_init(&g_ui, font);
+        m0_ui_set_async_cover_loader(&g_ui, m0_async_cover_poll, &ac);
+        m0_ui_load_real_tracks(&g_ui, paths, 1);
+        bool saw_pending = g_ui.real_cover_pending && !g_ui.real_cover_valid;
+        for (int i = 0; i < 200 && g_ui.real_cover_pending; i++) {
+            struct timespec nap = {0, 2000000L};
+            (void)nanosleep(&nap, NULL);
+            m0_ui_update(&g_ui, 0.016f);
+        }
+        ok = saw_pending && !g_ui.real_cover_pending && g_ui.real_cover_valid &&
+             g_ui.bg_hd_valid && (g_ui.bg_hd_track == 0) && (g_ui.bg_scaled[0] == 0xFF10E040u);
+        m0_ui_set_async_cover_loader(&g_ui, NULL, NULL);
+    }
+
+    m0_async_cover_stop(&ac);
+    return ok;
+}
+
+static bool test_bt_hw_wiring(m0_font_provider font) {
+    char cbuf[256];
+    bool ok =
+        hci_fmt_outputway(cbuf, sizeof(cbuf), false) && strcmp(cbuf, "{mcl-setoutputway\\0}") == 0 &&
+        hci_fmt_outputway(cbuf, sizeof(cbuf), true)  && strcmp(cbuf, "{mcl-setoutputway\\1}") == 0 &&
+        bt_is_valid_mac("AA:BB:CC:DD:EE:FF") &&
+        !bt_is_valid_mac("AA:BB; rm -rf /") &&
+        !bt_is_valid_mac("11:22:33:44:55:GG") &&
+        bt_format_asound_conf(cbuf, sizeof(cbuf), "AA:BB:CC:DD:EE:FF") &&
+        strcmp(cbuf,
+               "defaults.bluealsa{\n"
+               "interface \"hci0\"\n"
+               "device \"AA:BB:CC:DD:EE:FF\"\n"
+               "profile \"a2dp\"\n"
+               "}\n") == 0 &&
+        !bt_format_asound_conf(cbuf, sizeof(cbuf), "bad-mac");
+    if (ok) {
+        const char *sample =
+            "\x1b[0;94m[CHG]\x1b[0m Controller 00:11:22:33:44:55\n"
+            "Device AA:BB:CC:DD:EE:FF My Studio Cans\n"
+            "Device aa:bb:cc:dd:ee:ff Duplicate Should Skip\n"
+            "Device 11:22:33:44:55:66 Pocket Phone\n"
+            "Device ZZ:ZZ:ZZ:ZZ:ZZ:ZZ Invalid MAC\n";
+        char names[3][28], macs[3][18];
+        int cnt = bt_parse_bluetoothctl_devices(sample, names, macs, 3);
+        ok = (cnt == 2) &&
+             strcmp(macs[0], "AA:BB:CC:DD:EE:FF") == 0 &&
+             strcmp(names[0], "My Studio Cans") == 0 &&
+             strcmp(macs[1], "11:22:33:44:55:66") == 0 &&
+             strcmp(names[1], "Pocket Phone") == 0;
+    }
+    if (ok) {
+        /* Real-device build defaults to BT OFF with zero fake paired devices. */
+        m0_ui_init(&g_ui, font);
+        ok = (!g_ui.bt_enabled && g_ui.bt_paired_idx == -1 && g_ui.bt_dev_count == 0);
+    }
+    return ok;
+}
 
 static int run_self_test(const char *font_path) {
     if (!m0_spring_self_check() || !m0_theme_self_check() || !m0_lyrics_tag_self_check()) {
@@ -3634,24 +4372,31 @@ static int run_self_test(const char *font_path) {
         rmdir(tdir);
     }
 
+    /* Verify native 240x240 HD cover cache path & streaming box/bilinear resampler */
+    bool hd_cover_ok = test_hd_cover_and_resampler(font);
+    /* Verify Bluetooth hardware wiring helpers & zero fake devices on real build */
+    bool bt_hw_ok = test_bt_hw_wiring(font);
+    /* Verify async background pthread cover decoder state machine */
+    bool async_cover_ok = test_async_cover_state_machine(font);
+
     /* Verify UI core memory strictly < 1.50 MB */
     bool mem_ok = (m0_ui_core_memory_bytes() < (size_t)(1.50 * 1024.0 * 1024.0));
 
     if (scan_cnt != 3 || !sort_ok || !cache_ok || !fmt_ok || !audio_hw_ok || !gapless_ipc_ok || !boot_pol_ok ||
         !m3u_ok || !gbk_reader_ok || !pwr_dedupe_ok || !tag_cat_ok || !rotary_ok || !no_demo_ok || !state_fav_ok ||
-        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !mem_ok) {
-        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d mem=%d)\n",
+        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !mem_ok) {
+        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d mem=%d)\n",
                 scan_cnt, (int)sort_ok, (int)cache_ok, (int)fmt_ok, (int)audio_hw_ok,
                 (int)gapless_ipc_ok, (int)boot_pol_ok, (int)m3u_ok, (int)gbk_reader_ok,
                 (int)pwr_dedupe_ok, (int)tag_cat_ok,
                 (int)rotary_ok, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
                 (int)no_demo_ok, (int)state_fav_ok, (int)folder_create_ok, (int)no_cutoff_ok,
-                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)mem_ok);
+                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)mem_ok);
         m0_platform_ft_font_shutdown();
         return 1;
     }
 
-    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | mem=%.2fMB\n",
+    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | mem=%.2fMB\n",
            nonzero_total, px565, scan_cnt, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
            (double)m0_ui_core_memory_bytes() / (1024.0 * 1024.0));
 
@@ -3713,7 +4458,14 @@ int main(int argc, char **argv) {
 
     m0_lyrics_set_gbk_decoder(m0_gbk_decode_hook);
     m0_ui_init(&g_ui, font);
-    m0_ui_set_cover_loader(&g_ui, platform_load_cover, NULL);
+    static m0_async_cover async_cov;
+    if (m0_async_cover_start(&async_cov, platform_load_cover, NULL)) {
+        m0_ui_set_async_cover_loader(&g_ui, m0_async_cover_poll, &async_cov);
+        fprintf(stdout, "[Cover] async pthread worker started (240x240, latest-wins)\n");
+    } else {
+        m0_ui_set_cover_loader(&g_ui, platform_load_cover, NULL);
+        fprintf(stdout, "[Cover] async worker failed, fallback to sync decoder\n");
+    }
     const char *state_path = pick_state_path();
     const char *lib_cache_path = pick_lib_cache_path();
     const char *meta_cache_path = pick_meta_cache_path();
@@ -3796,6 +4548,11 @@ int main(int argc, char **argv) {
     sync_st.last_dac_filter = (g_ui.dac_filter != 0) ? 1 : 0;
     sync_st.last_high_gain = g_ui.high_gain ? 1 : 0;
     sync_st.has_hw_mixer = has_hw_mixer;
+    m0_bt_sync_state bt_st;
+    memset(&bt_st, 0, sizeof(bt_st));
+    bt_st.last_mode = (int)g_ui.bt_mode;
+    bt_st.last_codec = (int)g_ui.bt_codec;
+    bt_st.last_paired_idx = -1;
     int last_bl = -1;
     uint64_t last_ms = monotonic_ms();
     uint64_t last_bat_ms = 0;
@@ -3853,6 +4610,7 @@ int main(int argc, char **argv) {
         }
 
         hci_sync_tick(&ipc, hw.dac_fd, &g_ui, &tf_lib, &alsa_mx, &sync_st, now_ms, dt);
+        bt_sync_tick(&ipc, &g_ui, &sync_st, &bt_st);
         apply_backlight(&g_ui, &last_bl);
         if (now_ms - last_bat_ms >= 5000ULL) {
             last_bat_ms = now_ms;
@@ -3888,6 +4646,7 @@ int main(int argc, char **argv) {
     if (tf_cnt > 0) {
         m0_m3u_export_all(M0_TF_MUSIC_ROOT "/Playlists", &g_ui, ptrs, tf_cnt);
     }
+    m0_async_cover_stop(&async_cov);
     m0_books_free(&tf_books);
     hci_ipc_close(&ipc);
     hw_close(&hw);
