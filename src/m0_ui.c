@@ -605,21 +605,86 @@ static int build_visible_tracks(const m0_ui *ui, int out_indices[M0_REAL_MAX_TRA
     return n;
 }
 
-static int current_list_item_count(const m0_ui *ui) {
+static int list_item_count_for_tab(const m0_ui *ui, m0_lib_tab tab) {
     if (ui->filter_mode != M0_FILTER_NONE) {
         int tmp[M0_REAL_MAX_TRACKS];
         return build_visible_tracks(ui, tmp);
     }
-    if (ui->lib_tab == M0_TAB_ARTISTS) {
+    if (tab == M0_TAB_ARTISTS) {
         if (use_demo_catalog(ui)) return M0_ARTIST_COUNT;
         return ui->real_catalog ? ui->real_catalog->artist_count : 0;
     }
-    if (ui->lib_tab == M0_TAB_ALBUMS) {
+    if (tab == M0_TAB_ALBUMS) {
         if (use_demo_catalog(ui)) return M0_ALBUM_COUNT;
         return ui->real_catalog ? ui->real_catalog->album_count : 0;
     }
-    if (ui->lib_tab == M0_TAB_FOLDERS) return folder_tab_row_count(ui);
+    if (tab == M0_TAB_FOLDERS) return folder_tab_row_count(ui);
     return m0_ui_track_count(ui);
+}
+
+static int current_list_item_count(const m0_ui *ui) {
+    return list_item_count_for_tab(ui, ui->lib_tab);
+}
+
+static const uint32_t *resolve_tab_focus_cover(m0_ui *ui, m0_lib_tab tab, int focus_row,
+                                               int *out_track_idx, bool request_decode) {
+    if (out_track_idx) *out_track_idx = -1;
+    if (focus_row < 0) focus_row = 0;
+    bool is_tracks = (ui->filter_mode != M0_FILTER_NONE || tab == M0_TAB_TRACKS);
+    if (is_tracks) {
+        int vis[M0_REAL_MAX_TRACKS];
+        int n = build_visible_tracks(ui, vis);
+        if (n <= 0) return ui->covers[0];
+        if (focus_row >= n) focus_row = n - 1;
+        int ftid = vis[focus_row];
+        if (out_track_idx) *out_track_idx = ftid;
+        if (request_decode) request_preview_cover(ui, ftid);
+        return list_focus_cover(ui, ftid);
+    }
+    if (tab == M0_TAB_ARTISTS) {
+        if (use_demo_catalog(ui)) {
+#if M0_ENABLE_DEMO_DATA
+            if (focus_row < M0_ARTIST_COUNT) return ui->covers[g_artists[focus_row].rep_album];
+#endif
+        } else if (ui->real_catalog && focus_row < ui->real_catalog->artist_count) {
+            int rep = (int)ui->real_catalog->artist_rep_track[focus_row];
+            if (out_track_idx) *out_track_idx = rep;
+            if (request_decode) request_preview_cover(ui, rep);
+            return list_focus_cover(ui, rep);
+        }
+        return ui->covers[0];
+    }
+    if (tab == M0_TAB_ALBUMS) {
+        if (use_demo_catalog(ui)) {
+#if M0_ENABLE_DEMO_DATA
+            if (focus_row < M0_ALBUM_COUNT) return ui->covers[focus_row];
+#endif
+        } else if (ui->real_catalog && focus_row < ui->real_catalog->album_count) {
+            int rep = (int)ui->real_catalog->album_rep_track[focus_row];
+            if (out_track_idx) *out_track_idx = rep;
+            if (request_decode) request_preview_cover(ui, rep);
+            return list_focus_cover(ui, rep);
+        }
+        return ui->covers[0];
+    }
+    /* M0_TAB_FOLDERS */
+    int plc = active_playlist_count(ui);
+    int tf_start = 2 + plc;
+#if M0_ENABLE_DEMO_DATA
+    if (use_demo_catalog(ui) && focus_row >= tf_start && focus_row < tf_start + 3) {
+        return ui->covers[g_folder_rep_album[3 + (focus_row - tf_start)]];
+    } else if (focus_row < 2) {
+        return ui->covers[g_folder_rep_album[focus_row]];
+    }
+    return ui->covers[g_folder_rep_album[2]];
+#else
+    (void)plc; (void)tf_start;
+    if (m0_ui_track_count(ui) > 0) {
+        if (out_track_idx) *out_track_idx = ui->active_track;
+        return list_focus_cover(ui, ui->active_track);
+    }
+    return ui->covers[2];
+#endif
 }
 
 static void parse_real_track_meta(const char *path, char *artist, size_t acap, char *title, size_t tcap) {
@@ -767,6 +832,8 @@ int m0_ui_load_real_tracks(m0_ui *ui, const char *const *paths, int count) {
     if (!ui) return 0;
     ui->real_cover_valid = false;
     ui->real_cover_track = -1;
+    ui->tab_trans_active = false;
+    ui->tab_trans_t = 1.0f;
     qthumb_reset(ui);
     if (!paths || count <= 0) {
         ui->real_tracks_active = false;
@@ -835,6 +902,8 @@ static void clamp_list_cursor(m0_ui *ui);
 void m0_ui_set_real_catalog(m0_ui *ui, const m0_real_catalog *cat) {
     if (!ui) return;
     ui->real_catalog = cat;
+    ui->tab_trans_active = false;
+    ui->tab_trans_t = 1.0f;
     clamp_list_cursor(ui);
 }
 
@@ -2196,6 +2265,24 @@ static void draw_marquee_utf8(m0_gfx *g, float box_x, float y_top, float box_w,
 }
 
 static void set_lib_tab(m0_ui *ui, m0_lib_tab tab) {
+    bool can_animate = (ui->filter_mode == M0_FILTER_NONE && !ui->screen_locked &&
+                        ui->trans_spring.value < 0.25f && ui->lib_tab != tab &&
+                        ui->qs_spring.value < 0.05f && ui->settings_spring.value < 0.05f &&
+                        ui->queue_spring.value < 0.05f && ui->reader_mode == M0_RDR_CLOSED);
+    if (can_animate) {
+        const uint32_t *old_cov = resolve_tab_focus_cover(ui, ui->lib_tab, ui->list_cursor, NULL, false);
+        if (old_cov) {
+            memcpy(ui->tab_out_cover, old_cov, sizeof(ui->tab_out_cover));
+        }
+        ui->tab_out_tab = ui->lib_tab;
+        ui->tab_out_cursor = ui->list_cursor;
+        ui->tab_trans_active = true;
+        ui->tab_trans_t = 0.0f;
+    } else {
+        ui->tab_trans_active = false;
+        ui->tab_trans_t = 1.0f;
+    }
+
     ui->filter_mode = M0_FILTER_NONE;
     ui->lib_tab = tab;
     ui->list_cursor = (tab == M0_TAB_TRACKS) ? ui->active_track : 0;
@@ -2204,6 +2291,31 @@ static void set_lib_tab(m0_ui *ui, m0_lib_tab tab) {
         sync_active_cursor(ui);
     }
     m0_spring_snap(&ui->wheel_scroll_spring, (float)ui->list_cursor);
+
+    /* Decode incoming tab's representative cover immediately so both sliding covers are distinct */
+    if (can_animate && ui->cover_loader) {
+        int new_tid = -1;
+        (void)resolve_tab_focus_cover(ui, tab, ui->list_cursor, &new_tid, false);
+        if (new_tid >= 0 &&
+            !(ui->preview_cover_valid && ui->preview_cover_track == new_tid) &&
+            !(ui->real_cover_valid && ui->real_cover_track == new_tid)) {
+            const char *ppath = m0_ui_track_path(ui, new_tid);
+            if (ppath && ppath[0] &&
+                ui->cover_loader(ui->cover_loader_ctx, ppath, ui->preview_cover, M0_COVER_SIZE)) {
+                ui->preview_cover_valid = true;
+                ui->preview_cover_track = new_tid;
+                ui->preview_cover_want = new_tid;
+                ui->preview_cover_timer = 0.0f;
+                m0_theme_from_cover(ui->preview_cover, M0_COVER_SIZE, &ui->preview_cover_theme);
+            } else {
+                ui->preview_cover_valid = false;
+                ui->preview_cover_track = new_tid;
+                ui->preview_cover_want = new_tid;
+                ui->preview_cover_timer = 0.0f;
+            }
+        }
+    }
+
     preview_list_cursor_theme(ui, false);
     if (ui->reduced_motion) {
         m0_spring_snap(&ui->tab_pill_spring, (float)tab);
@@ -2214,6 +2326,8 @@ static void set_lib_tab(m0_ui *ui, m0_lib_tab tab) {
 
 static void enter_filter(m0_ui *ui, m0_filter_mode mode, int id, bool from_np) {
     if (mode == M0_FILTER_NONE) return;
+    ui->tab_trans_active = false;
+    ui->tab_trans_t = 1.0f;
     if (!from_np && ui->filter_mode == M0_FILTER_NONE) {
         ui->prev_tab_before_filter = ui->lib_tab;
     } else if (from_np) {
@@ -2242,6 +2356,8 @@ static void enter_filter(m0_ui *ui, m0_filter_mode mode, int id, bool from_np) {
 
 static void exit_filter(m0_ui *ui) {
     if (ui->filter_mode == M0_FILTER_NONE) return;
+    ui->tab_trans_active = false;
+    ui->tab_trans_t = 1.0f;
     ui->filter_mode = M0_FILTER_NONE;
     ui->lib_tab = ui->prev_tab_before_filter;
     ui->list_cursor = 0;
@@ -2366,6 +2482,8 @@ static void advance_track_on_end(m0_ui *ui) {
 static void open_now_playing(m0_ui *ui, int track_idx) {
     int n = m0_ui_track_count(ui);
     if (track_idx < 0 || track_idx >= n) return;
+    ui->tab_trans_active = false;
+    ui->tab_trans_t = 1.0f;
     if (ui->active_track != track_idx) {
         ui->active_track = track_idx;
         ui->track_pos_sec = 0.0f;
@@ -4026,6 +4144,16 @@ void m0_ui_update(m0_ui *ui, float dt) {
         qthumb_step_decode(ui);
     }
 
+    /* 3-beat library tab switch transition (0.58s total: retract panel + carousel cover -> settle -> return panel) */
+    if (ui->tab_trans_active) {
+        ui->tab_trans_t += dt / 0.58f;
+        if (ui->tab_trans_t >= 1.0f || ui->screen_locked || ui->trans_spring.target > 0.5f ||
+            ui->filter_mode != M0_FILTER_NONE) {
+            ui->tab_trans_active = false;
+            ui->tab_trans_t = 1.0f;
+        }
+    }
+
     /* Spatial springs */
     m0_spring_step(&ui->trans_spring, dt);
     m0_spring_step(&ui->swipe_spring, dt);
@@ -4357,6 +4485,28 @@ static void render_arc_tab_pill(m0_ui *ui, float alpha, float shift_x) {
     if (ui->filter_mode != M0_FILTER_NONE) return;
     static const char *tab_labels[4] = {"曲目", "音乐人", "专辑", "文件夹"};
     int ti = (int)ui->lib_tab;
+    if (ui->tab_trans_active) {
+        float tt = clampf(ui->tab_trans_t, 0.0f, 1.0f);
+        ti = (tt < 0.48f) ? (int)ui->tab_out_tab : (int)ui->lib_tab;
+        float pa = 1.0f;
+        float px = 0.0f;
+        if (tt < 0.32f) {
+            float p = tt / 0.32f;
+            float e = p * p * (3.0f - 2.0f * p);
+            pa = 1.0f - e;
+            px = ui->reduced_motion ? 0.0f : (-e * 20.0f);
+        } else if (tt < 0.64f) {
+            pa = 0.0f;
+        } else {
+            float p = (tt - 0.64f) / 0.36f;
+            float e = p * p * (3.0f - 2.0f * p);
+            pa = e;
+            px = ui->reduced_motion ? 0.0f : (-(1.0f - e) * 20.0f);
+        }
+        alpha *= pa;
+        shift_x += px;
+        if (alpha <= 0.01f) return;
+    }
     if (ti < 0 || ti > 3) ti = 0;
     float pw = (ti == 0 || ti == 2) ? 62.0f : 72.0f;
     m0_gfx_fill_rrect(g, 10.0f + shift_x, 206.0f, pw, 24.0f, 12.0f,
@@ -4371,13 +4521,73 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
     m0_gfx *g = &ui->gfx;
     const m0_theme *th = &ui->theme_cur;
 
-    float scroll_idx = ui->wheel_scroll_spring.value;
-    bool is_tracks = (ui->filter_mode != M0_FILTER_NONE || ui->lib_tab == M0_TAB_TRACKS);
+    m0_lib_tab draw_tab = ui->lib_tab;
+    int draw_cursor = ui->list_cursor;
+    float draw_scroll = ui->wheel_scroll_spring.value;
+    bool tab_anim = (ui->tab_trans_active && ui->filter_mode == M0_FILTER_NONE && trans_t < 0.25f);
+    float tab_t = tab_anim ? clampf(ui->tab_trans_t, 0.0f, 1.0f) : 1.0f;
+    if (tab_anim) {
+        if (tab_t < 0.32f) {
+            float p = tab_t / 0.32f;
+            float e = p * p * (3.0f - 2.0f * p);
+            if (ui->reduced_motion) panel_alpha *= (1.0f - e);
+            else arc_shift_x += e * 156.0f;
+        } else if (tab_t < 0.64f) {
+            panel_alpha = 0.0f;
+            arc_shift_x += 156.0f;
+        } else {
+            float p = (tab_t - 0.64f) / 0.36f;
+            float e = p * p * (3.0f - 2.0f * p);
+            if (ui->reduced_motion) panel_alpha *= e;
+            else arc_shift_x += (1.0f - e) * 156.0f;
+        }
+        if (tab_t < 0.48f) {
+            draw_tab = ui->tab_out_tab;
+            draw_cursor = ui->tab_out_cursor;
+            draw_scroll = (float)ui->tab_out_cursor;
+        }
+    }
+
+    float scroll_idx = draw_scroll;
+    bool is_tracks = (ui->filter_mode != M0_FILTER_NONE || draw_tab == M0_TAB_TRACKS);
     int vis[M0_REAL_MAX_TRACKS];
-    int n = is_tracks ? build_visible_tracks(ui, vis) : current_list_item_count(ui);
+    int n = is_tracks ? build_visible_tracks(ui, vis) : list_item_count_for_tab(ui, draw_tab);
+
+    /* 1. Determine focused item cover for full-bleed background (follows right-side highlighted song!) */
+    const uint32_t *bg_cov = resolve_tab_focus_cover(ui, ui->lib_tab, ui->list_cursor, NULL, true);
+
+    /* Full-bleed cover artwork background:
+     * During 3-beat tab switch, old cover slides LEFT out while new cover slides RIGHT in (crossfades if reduced_motion). */
+    if (tab_anim) {
+        float cp = clampf(tab_t / 0.62f, 0.0f, 1.0f);
+        float ce = cp * cp * (3.0f - 2.0f * cp);
+        if (ui->reduced_motion) {
+            m0_gfx_blit_rrect_scaled(g, ui->tab_out_cover, M0_COVER_SIZE, M0_COVER_SIZE,
+                                     0.0f, 0.0f, M0_W, M0_H, 0.0f, 1.0f, false);
+            m0_gfx_blit_rrect_scaled(g, bg_cov, M0_COVER_SIZE, M0_COVER_SIZE,
+                                     0.0f, 0.0f, M0_W, M0_H, 0.0f, ce, false);
+        } else {
+            float old_x = -ce * (float)M0_W;
+            float new_x = (1.0f - ce) * (float)M0_W;
+            if (old_x > -(float)M0_W + 0.5f) {
+                m0_gfx_blit_rrect_scaled(g, ui->tab_out_cover, M0_COVER_SIZE, M0_COVER_SIZE,
+                                         old_x, 0.0f, M0_W, M0_H, 0.0f, 1.0f, false);
+            }
+            if (new_x < (float)M0_W - 0.5f) {
+                m0_gfx_blit_rrect_scaled(g, bg_cov, M0_COVER_SIZE, M0_COVER_SIZE,
+                                         new_x, 0.0f, M0_W, M0_H, 0.0f, 1.0f, false);
+            }
+        }
+    } else {
+        m0_gfx_blit_rrect_scaled(g, bg_cov, M0_COVER_SIZE, M0_COVER_SIZE,
+                                 0.0f, 0.0f, M0_W, M0_H, 0.0f, 1.0f, false);
+    }
+    float top_scrim_a = lerpf(0.54f, 0.46f, clampf(trans_t, 0.0f, 1.0f));
+    m0_gfx_fill_vfade(g, 0.0f, 0.0f, M0_W, 44.0f, 0xFF000000u, top_scrim_a, 0.0f);
 
     if (n <= 0) {
-        const char *empty_title = (ui->filter_mode == M0_FILTER_NONE && ui->lib_tab == M0_TAB_TRACKS)
+        if (panel_alpha <= 0.008f) return;
+        const char *empty_title = (ui->filter_mode == M0_FILTER_NONE && draw_tab == M0_TAB_TRACKS)
                                       ? "未找到音频文件"
                                       : "暂无曲目";
         const char *empty_hint = (ui->filter_mode == M0_FILTER_PLAYLIST)
@@ -4395,58 +4605,7 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
                          M0_ALIGN_CENTER);
         return;
     }
-
-    /* 1. Determine focused item cover for full-bleed background (follows right-side highlighted song!) */
-    int focus_row = ui->list_cursor;
-    if (focus_row < 0) focus_row = 0;
-    if (focus_row >= n) focus_row = n - 1;
-    const uint32_t *bg_cov = ui->covers[0];
-    if (is_tracks) {
-        int ftid = vis[focus_row];
-        request_preview_cover(ui, ftid);
-        bg_cov = list_focus_cover(ui, ftid);
-    } else if (ui->lib_tab == M0_TAB_ARTISTS) {
-        if (use_demo_catalog(ui)) {
-#if M0_ENABLE_DEMO_DATA
-            if (focus_row < M0_ARTIST_COUNT) bg_cov = ui->covers[g_artists[focus_row].rep_album];
-#endif
-        } else if (ui->real_catalog && focus_row < ui->real_catalog->artist_count) {
-            int rep = (int)ui->real_catalog->artist_rep_track[focus_row];
-            request_preview_cover(ui, rep);
-            bg_cov = list_focus_cover(ui, rep);
-        }
-    } else if (ui->lib_tab == M0_TAB_ALBUMS) {
-        if (use_demo_catalog(ui)) {
-#if M0_ENABLE_DEMO_DATA
-            if (focus_row < M0_ALBUM_COUNT) bg_cov = ui->covers[focus_row];
-#endif
-        } else if (ui->real_catalog && focus_row < ui->real_catalog->album_count) {
-            int rep = (int)ui->real_catalog->album_rep_track[focus_row];
-            request_preview_cover(ui, rep);
-            bg_cov = list_focus_cover(ui, rep);
-        }
-    } else {
-        int plc = active_playlist_count(ui);
-        int tf_start = 2 + plc;
-#if M0_ENABLE_DEMO_DATA
-        if (use_demo_catalog(ui) && focus_row >= tf_start && focus_row < tf_start + 3) {
-            bg_cov = ui->covers[g_folder_rep_album[3 + (focus_row - tf_start)]];
-        } else if (focus_row < 2) {
-            bg_cov = ui->covers[g_folder_rep_album[focus_row]];
-        } else {
-            bg_cov = ui->covers[g_folder_rep_album[2]];
-        }
-#else
-        (void)plc; (void)tf_start;
-        bg_cov = (m0_ui_track_count(ui) > 0) ? list_focus_cover(ui, ui->active_track) : ui->covers[2];
-#endif
-    }
-
-    /* Full-bleed cover artwork background stays 100% solid across Stage 1 & Stage 2 (zero card flash) */
-    m0_gfx_blit_rrect_scaled(g, bg_cov, M0_COVER_SIZE, M0_COVER_SIZE,
-                             0.0f, 0.0f, M0_W, M0_H, 0.0f, 1.0f, false);
-    float top_scrim_a = lerpf(0.54f, 0.46f, clampf(trans_t, 0.0f, 1.0f));
-    m0_gfx_fill_vfade(g, 0.0f, 0.0f, M0_W, 44.0f, 0xFF000000u, top_scrim_a, 0.0f);
+    (void)draw_cursor;
 
     /* 2. Stage 1: Scheme E right crescent panel slides smoothly RIGHT off the screen */
     if (panel_alpha <= 0.008f || arc_shift_x >= (float)M0_W) return;
@@ -4504,7 +4663,7 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
                 }
 #endif
             }
-        } else if (ui->lib_tab == M0_TAB_ARTISTS) {
+        } else if (draw_tab == M0_TAB_ARTISTS) {
             if (use_demo_catalog(ui)) {
 #if M0_ENABLE_DEMO_DATA
                 if (row < M0_ARTIST_COUNT) {
@@ -4519,7 +4678,7 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
                          (unsigned)ui->real_catalog->artist_track_cnt[row],
                          (unsigned)ui->real_catalog->artist_album_cnt[row]);
             }
-        } else if (ui->lib_tab == M0_TAB_ALBUMS) {
+        } else if (draw_tab == M0_TAB_ALBUMS) {
             if (use_demo_catalog(ui)) {
 #if M0_ENABLE_DEMO_DATA
                 if (row < M0_ALBUM_COUNT) {
@@ -6684,12 +6843,13 @@ void m0_ui_print_memory_budget(const m0_ui *ui) {
     size_t fb16_b   = sizeof(ui->gfx.fb565);
     size_t cov_b    = sizeof(ui->covers);
     size_t rcov_b   = sizeof(ui->real_cover);
+    size_t tcov_b   = sizeof(ui->tab_out_cover);
     size_t qt_b     = sizeof(ui->qthumb_px);
     size_t glyph_b  = sizeof(ui->gfx.glyph_cache);
     size_t theme_b  = sizeof(ui->album_themes) + sizeof(ui->theme_from) +
                       sizeof(ui->theme_to) + sizeof(ui->theme_cur);
     size_t total_b  = sizeof(*ui);
-    size_t state_b  = total_b - (fb32_b + fb16_b + cov_b + rcov_b + qt_b + glyph_b + theme_b);
+    size_t state_b  = total_b - (fb32_b + fb16_b + cov_b + rcov_b + tcov_b + qt_b + glyph_b + theme_b);
 
     printf("[M0Pro Memory Budget] Target Hardware: X1000E 64 MB RAM (UI Core Budget < 1.50 MB)\n");
     printf("  - Logical Framebuffer (240x240 ARGB32): %7zu B (%.1f KB)\n", fb32_b, (double)fb32_b / 1024.0);
@@ -6698,6 +6858,8 @@ void m0_ui_print_memory_budget(const m0_ui *ui) {
            M0_ALBUM_COUNT, M0_COVER_SIZE, M0_COVER_SIZE, cov_b, (double)cov_b / 1024.0);
     printf("  - Active Real Cover   (1x %dx%d)    : %7zu B (%.1f KB)\n",
            M0_COVER_SIZE, M0_COVER_SIZE, rcov_b, (double)rcov_b / 1024.0);
+    printf("  - Tab Switch Cover    (1x %dx%d)    : %7zu B (%.1f KB)\n",
+           M0_COVER_SIZE, M0_COVER_SIZE, tcov_b, (double)tcov_b / 1024.0);
     printf("  - Queue Thumbnails    (%dx %dx%d)     : %7zu B (%.1f KB)\n",
            M0_QTHUMB_SLOTS, M0_QTHUMB_SIZE, M0_QTHUMB_SIZE, qt_b, (double)qt_b / 1024.0);
     printf("  - Glyph LRU Pool      (%d slots)     : %7zu B (%.1f KB)\n",

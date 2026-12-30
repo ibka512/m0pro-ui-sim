@@ -190,6 +190,12 @@ typedef struct {
     int preview_cover_want;
     float preview_cover_timer;
     m0_theme preview_cover_theme;
+    /* Outgoing cover snapshot for 3-beat library tab switch transition (+49 KB) */
+    uint32_t tab_out_cover[M0_COVER_SIZE * M0_COVER_SIZE];
+    bool tab_trans_active;
+    float tab_trans_t;
+    m0_lib_tab tab_out_tab;
+    int tab_out_cursor;
     /* Tiny 7-slot 44x44 LRU thumbnail cache for Play Queue visible rows (52.9 KB total) */
     uint32_t qthumb_px[M0_QTHUMB_SLOTS][M0_QTHUMB_SIZE * M0_QTHUMB_SIZE];
     int qthumb_track[M0_QTHUMB_SLOTS];
