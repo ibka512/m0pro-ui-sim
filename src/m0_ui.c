@@ -4144,9 +4144,9 @@ void m0_ui_update(m0_ui *ui, float dt) {
         qthumb_step_decode(ui);
     }
 
-    /* 3-beat library tab switch transition (0.58s total: retract panel + carousel cover -> settle -> return panel) */
+    /* 3-beat library tab switch transition (0.38s crisp: retract panel + carousel cover -> settle -> snap panel back) */
     if (ui->tab_trans_active) {
-        ui->tab_trans_t += dt / 0.58f;
+        ui->tab_trans_t += dt / 0.38f;
         if (ui->tab_trans_t >= 1.0f || ui->screen_locked || ui->trans_spring.target > 0.5f ||
             ui->filter_mode != M0_FILTER_NONE) {
             ui->tab_trans_active = false;
@@ -4490,16 +4490,18 @@ static void render_arc_tab_pill(m0_ui *ui, float alpha, float shift_x) {
         ti = (tt < 0.48f) ? (int)ui->tab_out_tab : (int)ui->lib_tab;
         float pa = 1.0f;
         float px = 0.0f;
-        if (tt < 0.32f) {
-            float p = tt / 0.32f;
-            float e = p * p * (3.0f - 2.0f * p);
+        if (tt < 0.28f) {
+            float p = tt / 0.28f;
+            float inv = 1.0f - p;
+            float e = 1.0f - inv * inv;
             pa = 1.0f - e;
             px = ui->reduced_motion ? 0.0f : (-e * 20.0f);
-        } else if (tt < 0.64f) {
+        } else if (tt < 0.62f) {
             pa = 0.0f;
         } else {
-            float p = (tt - 0.64f) / 0.36f;
-            float e = p * p * (3.0f - 2.0f * p);
+            float p = (tt - 0.62f) / 0.38f;
+            float inv = 1.0f - p;
+            float e = 1.0f - inv * inv * inv;
             pa = e;
             px = ui->reduced_motion ? 0.0f : (-(1.0f - e) * 20.0f);
         }
@@ -4527,17 +4529,19 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
     bool tab_anim = (ui->tab_trans_active && ui->filter_mode == M0_FILTER_NONE && trans_t < 0.25f);
     float tab_t = tab_anim ? clampf(ui->tab_trans_t, 0.0f, 1.0f) : 1.0f;
     if (tab_anim) {
-        if (tab_t < 0.32f) {
-            float p = tab_t / 0.32f;
-            float e = p * p * (3.0f - 2.0f * p);
+        if (tab_t < 0.28f) {
+            float p = tab_t / 0.28f;
+            float inv = 1.0f - p;
+            float e = 1.0f - inv * inv;
             if (ui->reduced_motion) panel_alpha *= (1.0f - e);
             else arc_shift_x += e * 156.0f;
-        } else if (tab_t < 0.64f) {
+        } else if (tab_t < 0.62f) {
             panel_alpha = 0.0f;
             arc_shift_x += 156.0f;
         } else {
-            float p = (tab_t - 0.64f) / 0.36f;
-            float e = p * p * (3.0f - 2.0f * p);
+            float p = (tab_t - 0.62f) / 0.38f;
+            float inv = 1.0f - p;
+            float e = 1.0f - inv * inv * inv;
             if (ui->reduced_motion) panel_alpha *= e;
             else arc_shift_x += (1.0f - e) * 156.0f;
         }
@@ -4559,7 +4563,7 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
     /* Full-bleed cover artwork background:
      * During 3-beat tab switch, old cover slides LEFT out while new cover slides RIGHT in (crossfades if reduced_motion). */
     if (tab_anim) {
-        float cp = clampf(tab_t / 0.62f, 0.0f, 1.0f);
+        float cp = clampf(tab_t / 0.64f, 0.0f, 1.0f);
         float ce = cp * cp * (3.0f - 2.0f * cp);
         if (ui->reduced_motion) {
             m0_gfx_blit_rrect_scaled(g, ui->tab_out_cover, M0_COVER_SIZE, M0_COVER_SIZE,
