@@ -24,6 +24,11 @@ static inline float lerpf(float a, float b, float t) {
     return a + (b - a) * t;
 }
 
+static inline uint32_t m0_div255(uint32_t x) {
+    uint32_t t = x + 128u;
+    return (t + (t >> 8)) >> 8;
+}
+
 static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint8_t alpha) {
     if (alpha == 0) return dst;
     if (alpha == 255) return 0xFF000000u | (src & 0x00FFFFFFu);
@@ -34,10 +39,30 @@ static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint8_t alpha) {
     uint32_t dg = (dst >> 8) & 0xFFu;
     uint32_t db = dst & 0xFFu;
     uint32_t ia = 255u - alpha;
-    uint32_t r = (sr * alpha + dr * ia + 127u) / 255u;
-    uint32_t g = (sg * alpha + dg * ia + 127u) / 255u;
-    uint32_t b = (sb * alpha + db * ia + 127u) / 255u;
+    uint32_t r = m0_div255(sr * alpha + dr * ia);
+    uint32_t g = m0_div255(sg * alpha + dg * ia);
+    uint32_t b = m0_div255(sb * alpha + db * ia);
     return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static inline void fill_span_u32(uint32_t *row, int x0, int x1, uint32_t color, uint32_t a8) {
+    if (x0 >= x1 || a8 == 0) return;
+    if (a8 >= 255u) {
+        uint32_t solid = 0xFF000000u | (color & 0x00FFFFFFu);
+        for (int px = x0; px < x1; px++) row[px] = solid;
+        return;
+    }
+    uint32_t ia = 255u - a8;
+    uint32_t sr = ((color >> 16) & 0xFFu) * a8;
+    uint32_t sg = ((color >> 8) & 0xFFu) * a8;
+    uint32_t sb = (color & 0xFFu) * a8;
+    for (int px = x0; px < x1; px++) {
+        uint32_t dst = row[px];
+        uint32_t r = m0_div255(sr + ((dst >> 16) & 0xFFu) * ia);
+        uint32_t g = m0_div255(sg + ((dst >> 8) & 0xFFu) * ia);
+        uint32_t b = m0_div255(sb + (dst & 0xFFu) * ia);
+        row[px] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
 }
 
 static inline void blend_at(m0_gfx *g, int x, int y, uint32_t color, float cov) {
@@ -89,10 +114,24 @@ void m0_gfx_clear(m0_gfx *g, uint32_t color) {
 }
 
 void m0_gfx_fill_rrect(m0_gfx *g, float x, float y, float w, float h, float r, uint32_t color) {
-    if (w <= 0.0f || h <= 0.0f || ((color >> 24) & 0xFFu) == 0) return;
+    uint32_t a8 = (color >> 24) & 0xFFu;
+    if (w <= 0.0f || h <= 0.0f || a8 == 0) return;
     float max_r = (w < h ? w : h) * 0.5f;
     if (r > max_r) r = max_r;
     if (r < 0.0f) r = 0.0f;
+
+    /* Fast path: unrounded rectangle (scrims, full-screen dimmers, bars) — zero sqrtf/float per pixel */
+    if (r <= 0.05f) {
+        int x0 = clampi((int)floorf(x + 0.5f), g->clip_x0, g->clip_x1);
+        int y0 = clampi((int)floorf(y + 0.5f), g->clip_y0, g->clip_y1);
+        int x1 = clampi((int)floorf(x + w + 0.5f), g->clip_x0, g->clip_x1);
+        int y1 = clampi((int)floorf(y + h + 0.5f), g->clip_y0, g->clip_y1);
+        if (x0 >= x1 || y0 >= y1) return;
+        for (int py = y0; py < y1; py++) {
+            fill_span_u32(g->fb + py * M0_W, x0, x1, color, a8);
+        }
+        return;
+    }
 
     float cx = x + w * 0.5f;
     float cy = y + h * 0.5f;
@@ -103,15 +142,47 @@ void m0_gfx_fill_rrect(m0_gfx *g, float x, float y, float w, float h, float r, u
     int y0 = clampi((int)floorf(y) - 1, g->clip_y0, g->clip_y1);
     int x1 = clampi((int)ceilf(x + w) + 1, g->clip_x0, g->clip_x1);
     int y1 = clampi((int)ceilf(y + h) + 1, g->clip_y0, g->clip_y1);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    /* 3-band fast split: run SDF only on the 4 corner regions; fill interior/edges with integer spans */
+    int ix0 = clampi((int)ceilf(x + r + 0.6f), x0, x1);
+    int ix1 = clampi((int)floorf(x + w - r - 0.6f), ix0, x1);
+    int sx0 = clampi((int)ceilf(x + 0.6f), x0, x1);
+    int sx1 = clampi((int)floorf(x + w - 0.6f), sx0, x1);
+    int iy0 = clampi((int)ceilf(y + r + 0.6f), y0, y1);
+    int iy1 = clampi((int)floorf(y + h - r - 0.6f), iy0, y1);
 
     for (int py = y0; py < y1; py++) {
-        float fy = (float)py + 0.5f;
-        for (int px = x0; px < x1; px++) {
-            float fx = (float)px + 0.5f;
-            float d = sdf_rrect(fx, fy, cx, cy, hx, hy, r);
-            if (d < 0.6f) {
-                float cov = clampf(0.5f - d, 0.0f, 1.0f);
-                blend_at(g, px, py, color, cov);
+        uint32_t *row = g->fb + py * M0_W;
+        if (py >= iy0 && py < iy1 && sx0 < sx1) {
+            /* Straight middle band: 1px AA on left/right edges, pure integer fill across center */
+            float fy = (float)py + 0.5f;
+            for (int px = x0; px < sx0; px++) {
+                float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+            fill_span_u32(row, sx0, sx1, color, a8);
+            for (int px = sx1; px < x1; px++) {
+                float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+        } else if (ix0 < ix1 && py >= (int)ceilf(y + 0.6f) && py < (int)floorf(y + h - 0.6f)) {
+            /* Top/bottom cap rows: SDF only on left/right rounded corners, solid span in between */
+            float fy = (float)py + 0.5f;
+            for (int px = x0; px < ix0; px++) {
+                float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+            fill_span_u32(row, ix0, ix1, color, a8);
+            for (int px = ix1; px < x1; px++) {
+                float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+        } else {
+            float fy = (float)py + 0.5f;
+            for (int px = x0; px < x1; px++) {
+                float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
             }
         }
     }
@@ -425,14 +496,15 @@ void m0_gfx_fill_vfade(m0_gfx *g, float x, float y, float w, float h, uint32_t r
     int y0 = clampi((int)floorf(y), g->clip_y0, g->clip_y1);
     int x1 = clampi((int)ceilf(x + w), g->clip_x0, g->clip_x1);
     int y1 = clampi((int)ceilf(y + h), g->clip_y0, g->clip_y1);
+    if (x0 >= x1 || y0 >= y1) return;
     uint32_t col = 0xFF000000u | (rgb_color & 0x00FFFFFFu);
+    float inv_h = 1.0f / h;
     for (int py = y0; py < y1; py++) {
-        float t = clampf(((float)py + 0.5f - y) / h, 0.0f, 1.0f);
+        float t = clampf(((float)py + 0.5f - y) * inv_h, 0.0f, 1.0f);
         float a = lerpf(a_top, a_bot, t);
-        if (a <= 0.002f) continue;
-        for (int px = x0; px < x1; px++) {
-            blend_at(g, px, py, col, a);
-        }
+        uint32_t a8 = (uint32_t)(clampf(a, 0.0f, 1.0f) * 255.0f + 0.5f);
+        if (a8 == 0) continue;
+        fill_span_u32(g->fb + py * M0_W, x0, x1, col, a8);
     }
 }
 
@@ -520,13 +592,12 @@ void m0_gfx_blit_rrect_scaled(m0_gfx *g,
         uint32_t a8 = (uint32_t)(alpha * 255.0f + 0.5f);
         uint32_t inv_a = 255u - a8;
         int32_t base_sx = (int32_t)((((double)x0 + 0.5 - (double)dst_x) / (double)dst_w) * (double)max_sx);
-        for (int py = y0; py < y1; py++) {
-            int32_t sy = (int32_t)((((double)py + 0.5 - (double)dst_y) / (double)dst_h) * (double)max_sy);
-            if (sy < 0) sy = 0;
-            else if (sy > max_sy) sy = max_sy;
-            int iy = sy >> 16;
+        int32_t sy = (int32_t)((((double)y0 + 0.5 - (double)dst_y) / (double)dst_h) * (double)max_sy);
+        for (int py = y0; py < y1; py++, sy += step_y) {
+            int32_t csy = (sy < 0) ? 0 : ((sy > max_sy) ? max_sy : sy);
+            int iy = csy >> 16;
             int iy1 = (iy + 1 < src_h) ? (iy + 1) : iy;
-            uint32_t fy = (uint32_t)((sy >> 8) & 0xFF);
+            uint32_t fy = (uint32_t)((csy >> 8) & 0xFF);
             uint32_t ify = 256u - fy;
             const uint32_t *srow0 = src + iy * src_w;
             const uint32_t *srow1 = src + iy1 * src_w;
@@ -565,14 +636,13 @@ void m0_gfx_blit_rrect_scaled(m0_gfx *g,
                     uint32_t b = ((c00 & 0xFFu) * w00 + (c10 & 0xFFu) * w10 +
                                   (c01 & 0xFFu) * w01 + (c11 & 0xFFu) * w11) >> 16;
                     uint32_t dst = drow[px];
-                    uint32_t dr = (r * a8 + ((dst >> 16) & 0xFFu) * inv_a + 127u) / 255u;
-                    uint32_t dg = (gr * a8 + ((dst >> 8) & 0xFFu) * inv_a + 127u) / 255u;
-                    uint32_t db = (b * a8 + (dst & 0xFFu) * inv_a + 127u) / 255u;
+                    uint32_t dr = m0_div255(r * a8 + ((dst >> 16) & 0xFFu) * inv_a);
+                    uint32_t dg = m0_div255(gr * a8 + ((dst >> 8) & 0xFFu) * inv_a);
+                    uint32_t db = m0_div255(b * a8 + (dst & 0xFFu) * inv_a);
                     drow[px] = 0xFF000000u | (dr << 16) | (dg << 8) | db;
                 }
             }
         }
-        (void)step_y;
         return;
     }
 

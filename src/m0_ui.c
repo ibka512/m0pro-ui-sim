@@ -826,6 +826,31 @@ static void qthumb_step_decode(m0_ui *ui) {
     }
 }
 
+static inline uint32_t ui_blend_rgb(uint32_t c0, uint32_t c1, float t) {
+    if (t <= 0.001f) return 0xFF000000u | (c0 & 0x00FFFFFFu);
+    if (t >= 0.999f) return 0xFF000000u | (c1 & 0x00FFFFFFu);
+    uint32_t a = (uint32_t)(t * 256.0f + 0.5f);
+    uint32_t ia = 256u - a;
+    uint32_t r = (((c0 >> 16) & 0xFFu) * ia + ((c1 >> 16) & 0xFFu) * a) >> 8;
+    uint32_t g = (((c0 >> 8) & 0xFFu) * ia + ((c1 >> 8) & 0xFFu) * a) >> 8;
+    uint32_t b = ((c0 & 0xFFu) * ia + (c1 & 0xFFu) * a) >> 8;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static void blit_cover_fullbleed_cached(m0_ui *ui, const uint32_t *src) {
+    if (!src) return;
+    if (ui->bg_scaled_src != src || ui->bg_scaled_gen != ui->cover_gen) {
+        /* Render scaled 112x112 -> 240x240 once into cache using Q16 integer fast path */
+        m0_gfx_blit_rrect_scaled(&ui->gfx, src, M0_COVER_SIZE, M0_COVER_SIZE,
+                                 0.0f, 0.0f, (float)M0_W, (float)M0_H, 0.0f, 1.0f, false);
+        memcpy(ui->bg_scaled, ui->gfx.fb, sizeof(ui->bg_scaled));
+        ui->bg_scaled_src = src;
+        ui->bg_scaled_gen = ui->cover_gen;
+        return;
+    }
+    memcpy(ui->gfx.fb, ui->bg_scaled, sizeof(ui->bg_scaled));
+}
+
 static void load_active_track_assets(m0_ui *ui, bool instant_theme);
 
 int m0_ui_load_real_tracks(m0_ui *ui, const char *const *paths, int count) {
@@ -834,6 +859,9 @@ int m0_ui_load_real_tracks(m0_ui *ui, const char *const *paths, int count) {
     ui->real_cover_track = -1;
     ui->tab_trans_active = false;
     ui->tab_trans_t = 1.0f;
+    ui->tab_decode_pending = false;
+    ui->cover_gen++;
+    ui->dirty = true;
     qthumb_reset(ui);
     if (!paths || count <= 0) {
         ui->real_tracks_active = false;
@@ -894,6 +922,8 @@ void m0_ui_set_real_cover(m0_ui *ui, int track_idx, const uint32_t *argb) {
     memcpy(ui->real_cover, argb, sizeof(ui->real_cover));
     ui->real_cover_valid = true;
     ui->real_cover_track = track_idx;
+    ui->cover_gen++;
+    ui->dirty = true;
     m0_theme_from_cover(ui->real_cover, M0_COVER_SIZE, &ui->real_cover_theme);
 }
 
@@ -904,6 +934,8 @@ void m0_ui_set_real_catalog(m0_ui *ui, const m0_real_catalog *cat) {
     ui->real_catalog = cat;
     ui->tab_trans_active = false;
     ui->tab_trans_t = 1.0f;
+    ui->tab_decode_pending = false;
+    ui->dirty = true;
     clamp_list_cursor(ui);
 }
 
@@ -1144,13 +1176,16 @@ static void load_active_track_assets(m0_ui *ui, bool instant_theme) {
                 ui->real_cover_theme = ui->preview_cover_theme;
                 ui->real_cover_valid = true;
                 ui->real_cover_track = ui->active_track;
+                ui->cover_gen++;
             } else if (ui->cover_loader(ui->cover_loader_ctx, rpath, ui->real_cover, M0_COVER_SIZE)) {
                 ui->real_cover_valid = true;
                 ui->real_cover_track = ui->active_track;
+                ui->cover_gen++;
                 m0_theme_from_cover(ui->real_cover, M0_COVER_SIZE, &ui->real_cover_theme);
             } else {
                 ui->real_cover_valid = false;
                 ui->real_cover_track = ui->active_track;
+                ui->cover_gen++;
             }
         }
     } else if (!rpath) {
@@ -2292,30 +2327,23 @@ static void set_lib_tab(m0_ui *ui, m0_lib_tab tab) {
     }
     m0_spring_snap(&ui->wheel_scroll_spring, (float)ui->list_cursor);
 
-    /* Decode incoming tab's representative cover immediately so both sliding covers are distinct */
+    /* Defer incoming tab's cover decode by 1 frame so touch-to-motion starts with ZERO stall */
+    ui->tab_decode_pending = false;
+    ui->tab_decode_tid = -1;
     if (can_animate && ui->cover_loader) {
         int new_tid = -1;
         (void)resolve_tab_focus_cover(ui, tab, ui->list_cursor, &new_tid, false);
         if (new_tid >= 0 &&
             !(ui->preview_cover_valid && ui->preview_cover_track == new_tid) &&
             !(ui->real_cover_valid && ui->real_cover_track == new_tid)) {
-            const char *ppath = m0_ui_track_path(ui, new_tid);
-            if (ppath && ppath[0] &&
-                ui->cover_loader(ui->cover_loader_ctx, ppath, ui->preview_cover, M0_COVER_SIZE)) {
-                ui->preview_cover_valid = true;
-                ui->preview_cover_track = new_tid;
-                ui->preview_cover_want = new_tid;
-                ui->preview_cover_timer = 0.0f;
-                m0_theme_from_cover(ui->preview_cover, M0_COVER_SIZE, &ui->preview_cover_theme);
-            } else {
-                ui->preview_cover_valid = false;
-                ui->preview_cover_track = new_tid;
-                ui->preview_cover_want = new_tid;
-                ui->preview_cover_timer = 0.0f;
-            }
+            ui->tab_decode_pending = true;
+            ui->tab_decode_tid = new_tid;
+            ui->preview_cover_want = new_tid;
+            ui->preview_cover_timer = 0.0f;
         }
     }
 
+    ui->dirty = true;
     preview_list_cursor_theme(ui, false);
     if (ui->reduced_motion) {
         m0_spring_snap(&ui->tab_pill_spring, (float)tab);
@@ -2903,6 +2931,7 @@ static void activate_list_row(m0_ui *ui, int row) {
 
 void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
     if (!ev) return;
+    ui->dirty = true;
 
     /* Screen Lock / Sleep: ONLY Power key (P) or screen tap wakes.
      * Wheel rotation, Up/Down (simulated wheel), and other keys are strictly ignored
@@ -4117,6 +4146,31 @@ void m0_ui_update(m0_ui *ui, float dt) {
         }
     }
 
+    /* Deferred tab-switch cover decode runs after panel has begun moving (zero tap stall!) */
+    if (ui->tab_decode_pending && (!ui->tab_trans_active || ui->tab_trans_t >= 0.09f)) {
+        int dtid = ui->tab_decode_tid;
+        ui->tab_decode_pending = false;
+        ui->tab_decode_tid = -1;
+        if (dtid >= 0 && ui->cover_loader &&
+            !(ui->preview_cover_valid && ui->preview_cover_track == dtid) &&
+            !(ui->real_cover_valid && ui->real_cover_track == dtid)) {
+            const char *ppath = m0_ui_track_path(ui, dtid);
+            if (ppath && ppath[0] &&
+                ui->cover_loader(ui->cover_loader_ctx, ppath, ui->preview_cover, M0_COVER_SIZE)) {
+                ui->preview_cover_valid = true;
+                ui->preview_cover_track = dtid;
+                ui->cover_gen++;
+                m0_theme_from_cover(ui->preview_cover, M0_COVER_SIZE, &ui->preview_cover_theme);
+                transition_theme_to_target(ui, &ui->preview_cover_theme, false);
+            } else {
+                ui->preview_cover_valid = false;
+                ui->preview_cover_track = dtid;
+                ui->cover_gen++;
+            }
+            ui->dirty = true;
+        }
+    }
+
     /* Debounced preview cover decode for highlighted track in list (keeps wheel scrolling 60fps!) */
     if (!ui->screen_locked && ui->cover_loader && ui->trans_spring.value < 0.25f &&
         ui->preview_cover_want >= 0 &&
@@ -4130,12 +4184,15 @@ void m0_ui_update(m0_ui *ui, float dt) {
                 ui->cover_loader(ui->cover_loader_ctx, ppath, ui->preview_cover, M0_COVER_SIZE)) {
                 ui->preview_cover_valid = true;
                 ui->preview_cover_track = ui->preview_cover_want;
+                ui->cover_gen++;
                 m0_theme_from_cover(ui->preview_cover, M0_COVER_SIZE, &ui->preview_cover_theme);
                 transition_theme_to_target(ui, &ui->preview_cover_theme, false);
             } else {
                 ui->preview_cover_valid = false;
                 ui->preview_cover_track = ui->preview_cover_want;
+                ui->cover_gen++;
             }
+            ui->dirty = true;
         }
     }
 
@@ -4172,8 +4229,12 @@ void m0_ui_update(m0_ui *ui, float dt) {
     m0_spring_step(&ui->queue_wheel_spring, dt);
 
     /* Effects springs (critically damped, zero overshoot) */
+    bool theme_was_active = ui->theme_spring.active;
     m0_spring_step(&ui->theme_spring, dt);
-    m0_theme_lerp(&ui->theme_from, &ui->theme_to, ui->theme_spring.value, &ui->theme_cur);
+    if (theme_was_active || ui->theme_spring.active) {
+        m0_theme_lerp(&ui->theme_from, &ui->theme_to, ui->theme_spring.value, &ui->theme_cur);
+        ui->dirty = true;
+    }
     m0_spring_step(&ui->wave_amp_spring, dt);
     m0_spring_step(&ui->play_color_spring, dt);
 
@@ -4229,7 +4290,7 @@ static void render_status_bar(m0_ui *ui, float alpha) {
     uint32_t bt_col = ui->bt_enabled ? th->primary : th->outline_variant;
     m0_icon_bluetooth(g, 203.0f, 13.0f, 10.5f, with_alpha(bt_col, alpha));
 
-    uint32_t bat_track = m0_color_lerp_oklab(th->surface, th->on_surface_variant, 0.34f);
+    uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.34f);
     m0_icon_battery_ring(g, 222.0f, 13.0f, 5.8f, 2.0f, ui->battery_pct, ui->charging,
                          with_alpha(th->on_surface, alpha),
                          with_alpha(bat_track, alpha),
@@ -4413,7 +4474,7 @@ static inline uint32_t blend_px_u8(uint32_t dst, uint32_t src, uint32_t a8) {
 
 static void draw_scheme_e_overlay(m0_gfx *g, const m0_theme *th, float alpha, float shift_x) {
     if (alpha <= 0.005f || shift_x >= (float)M0_W) return;
-    uint32_t arc_col = m0_color_lerp_oklab(th->surface, th->primary_container, 0.58f);
+    uint32_t arc_col = ui_blend_rgb(th->surface, th->primary_container, 0.58f);
     uint32_t edge_col = th->primary;
     uint32_t ar = (arc_col >> 16) & 0xFFu;
     uint32_t ag = (arc_col >> 8) & 0xFFu;
@@ -4554,11 +4615,22 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
 
     float scroll_idx = draw_scroll;
     bool is_tracks = (ui->filter_mode != M0_FILTER_NONE || draw_tab == M0_TAB_TRACKS);
+    bool direct_tracks = (ui->filter_mode == M0_FILTER_NONE && draw_tab == M0_TAB_TRACKS);
     int vis[M0_REAL_MAX_TRACKS];
-    int n = is_tracks ? build_visible_tracks(ui, vis) : list_item_count_for_tab(ui, draw_tab);
+    int n = direct_tracks ? m0_ui_track_count(ui)
+                          : (is_tracks ? build_visible_tracks(ui, vis) : list_item_count_for_tab(ui, draw_tab));
 
     /* 1. Determine focused item cover for full-bleed background (follows right-side highlighted song!) */
-    const uint32_t *bg_cov = resolve_tab_focus_cover(ui, ui->lib_tab, ui->list_cursor, NULL, true);
+    const uint32_t *bg_cov = NULL;
+    if (ui->filter_mode == M0_FILTER_NONE && ui->lib_tab == M0_TAB_TRACKS && m0_ui_track_count(ui) > 0) {
+        int ftid = ui->list_cursor;
+        if (ftid < 0) ftid = 0;
+        if (ftid >= m0_ui_track_count(ui)) ftid = m0_ui_track_count(ui) - 1;
+        request_preview_cover(ui, ftid);
+        bg_cov = list_focus_cover(ui, ftid);
+    } else {
+        bg_cov = resolve_tab_focus_cover(ui, ui->lib_tab, ui->list_cursor, NULL, true);
+    }
 
     /* Full-bleed cover artwork background:
      * During 3-beat tab switch, old cover slides LEFT out while new cover slides RIGHT in (crossfades if reduced_motion). */
@@ -4566,8 +4638,7 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
         float cp = clampf(tab_t / 0.64f, 0.0f, 1.0f);
         float ce = cp * cp * (3.0f - 2.0f * cp);
         if (ui->reduced_motion) {
-            m0_gfx_blit_rrect_scaled(g, ui->tab_out_cover, M0_COVER_SIZE, M0_COVER_SIZE,
-                                     0.0f, 0.0f, M0_W, M0_H, 0.0f, 1.0f, false);
+            blit_cover_fullbleed_cached(ui, ui->tab_out_cover);
             m0_gfx_blit_rrect_scaled(g, bg_cov, M0_COVER_SIZE, M0_COVER_SIZE,
                                      0.0f, 0.0f, M0_W, M0_H, 0.0f, ce, false);
         } else {
@@ -4583,8 +4654,7 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
             }
         }
     } else {
-        m0_gfx_blit_rrect_scaled(g, bg_cov, M0_COVER_SIZE, M0_COVER_SIZE,
-                                 0.0f, 0.0f, M0_W, M0_H, 0.0f, 1.0f, false);
+        blit_cover_fullbleed_cached(ui, bg_cov);
     }
     float top_scrim_a = lerpf(0.54f, 0.46f, clampf(trans_t, 0.0f, 1.0f));
     m0_gfx_fill_vfade(g, 0.0f, 0.0f, M0_W, 44.0f, 0xFF000000u, top_scrim_a, 0.0f);
@@ -4614,11 +4684,15 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
     /* 2. Stage 1: Scheme E right crescent panel slides smoothly RIGHT off the screen */
     if (panel_alpha <= 0.008f || arc_shift_x >= (float)M0_W) return;
     draw_scheme_e_overlay(g, th, panel_alpha, arc_shift_x);
-    uint32_t arc_col = m0_color_lerp_oklab(th->surface, th->primary_container, 0.58f);
+    uint32_t arc_col = ui_blend_rgb(th->surface, th->primary_container, 0.58f);
 
-    /* 3. Arc-hugging perspective items slide smoothly with the right panel */
-    for (int row = 0; row < n; row++) {
-        int tid = is_tracks ? vis[row] : -1;
+    /* 3. Arc-hugging perspective items: ONLY iterate the <= 7 visible rows (O(1) even with 3,000 songs!) */
+    int row_start = (int)floorf(scroll_idx) - 3;
+    int row_end = (int)ceilf(scroll_idx) + 3;
+    if (row_start < 0) row_start = 0;
+    if (row_end >= n) row_end = n - 1;
+    for (int row = row_start; row <= row_end; row++) {
+        int tid = is_tracks ? (direct_tracks ? row : vis[row]) : -1;
 
         float delta = (float)row - scroll_idx;
         float d = fabsf(delta);
@@ -4729,7 +4803,7 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
             m0_gfx_fill_circle(g, arc_x + 0.5f, cy, 3.8f, with_alpha(th->primary, row_a));
             float sub_a = smoothstepf(0.45f, 0.12f, d) * row_a;
             uint32_t title_col = th->on_primary_container;
-            uint32_t sub_col = m0_color_lerp_oklab(arc_col, th->on_primary_container, 0.82f);
+            uint32_t sub_col = ui_blend_rgb(arc_col, th->on_primary_container, 0.82f);
             float title_y = lerpf(cy - 12.0f, cy - 21.0f, smoothstepf(0.45f, 0.12f, d));
             draw_marquee_utf8(g, text_x, title_y, max_w, title, font_px, weight,
                               with_alpha(title_col, row_a), ui->marquee_phase, false);
@@ -4744,8 +4818,8 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
             }
         } else {
             uint32_t title_col = (font_px >= 18)
-                                     ? m0_color_lerp_oklab(arc_col, th->on_surface, 0.92f)
-                                     : m0_color_lerp_oklab(arc_col, th->on_surface_variant, 0.95f);
+                                     ? ui_blend_rgb(arc_col, th->on_surface, 0.92f)
+                                     : ui_blend_rgb(arc_col, th->on_surface_variant, 0.95f);
             float title_y = cy - (float)font_px * 0.58f;
             m0_gfx_draw_utf8(g, text_x, title_y, max_w, title, font_px, weight,
                              with_alpha(title_col, row_a), M0_ALIGN_LEFT);
@@ -5077,6 +5151,8 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
                 m0_gfx_blit_rrect_scaled(g, track_cover(ui, other_idx), M0_COVER_SIZE, M0_COVER_SIZE,
                                          other_x, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
             }
+        } else if (np_vis >= 0.995f) {
+            blit_cover_fullbleed_cached(ui, track_cover(ui, ui->active_track));
         } else {
             m0_gfx_blit_rrect_scaled(g, track_cover(ui, ui->active_track), M0_COVER_SIZE, M0_COVER_SIZE,
                                      0.0f, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
@@ -5854,7 +5930,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                          12, M0_WEIGHT_MEDIUM,
                          with_alpha(ui->bt_scanning ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_CENTER);
     } else {
-        uint32_t bat_track = m0_color_lerp_oklab(th->surface, th->on_surface_variant, 0.34f);
+        uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.34f);
         m0_icon_battery_ring(g, 220.0f + off_x, 20.0f, 5.8f, 2.0f, ui->battery_pct, ui->charging,
                              with_alpha(th->on_surface, s_t),
                              with_alpha(bat_track, s_t),
@@ -6268,7 +6344,7 @@ static void render_reader(m0_ui *ui) {
     if (ui->reader_mode == M0_RDR_CLOSED) return;
     m0_gfx *g = &ui->gfx;
     const m0_theme *th = &ui->theme_cur;
-    uint32_t bat_track = m0_color_lerp_oklab(th->surface, th->on_surface_variant, 0.34f);
+    uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.34f);
     int bc = reader_total_books(ui);
 
     if (bc <= 0) {
@@ -6607,6 +6683,34 @@ static void render_toast(m0_ui *ui) {
                      with_alpha(th->on_surface, a), M0_ALIGN_CENTER);
 }
 
+bool m0_ui_needs_redraw(const m0_ui *ui) {
+    if (!ui) return false;
+    if (ui->dirty || ui->playing || ui->tab_trans_active || ui->tab_decode_pending ||
+        ui->gest != M0_GEST_NONE || ui->bt_scanning || ui->lib_scanning ||
+        ui->toast_timer > 0.0f || ui->vol_hold_timer > 0.0f ||
+        ui->index_hud_timer > 0.0f || ui->power_confirm_timer > 0.0f ||
+        ui->ipc_meter_hold > 0.0f || ui->enter_click_timer > 0.0f) {
+        return true;
+    }
+    if (!ui->screen_locked && ui->cover_loader && ui->trans_spring.value < 0.25f &&
+        ui->preview_cover_want >= 0 &&
+        !(ui->preview_cover_valid && ui->preview_cover_track == ui->preview_cover_want) &&
+        !(ui->real_cover_valid && ui->real_cover_track == ui->preview_cover_want)) {
+        return true;
+    }
+    if (ui->trans_spring.active || ui->swipe_spring.active || ui->qs_spring.active ||
+        ui->queue_spring.active || ui->settings_spring.active || ui->index_hud_spring.active ||
+        ui->play_morph_spring.active || ui->tab_pill_spring.active || ui->lyrics_spring.active ||
+        ui->lyrics_scroll_spring.active || ui->wheel_scroll_spring.active ||
+        ui->reader_chap_spring.active || ui->settings_wheel_spring.active ||
+        ui->settings_prefs_spring.active || ui->queue_wheel_spring.active ||
+        ui->theme_spring.active || ui->vol_spring.active ||
+        ui->wave_amp_spring.active || ui->play_color_spring.active) {
+        return true;
+    }
+    return false;
+}
+
 void m0_ui_render(m0_ui *ui) {
     m0_gfx *g = &ui->gfx;
     m0_gfx_reset_clip(g);
@@ -6614,13 +6718,15 @@ void m0_ui_render(m0_ui *ui) {
     if (ui->screen_locked) {
         render_lock_screen(ui);
         m0_gfx_convert_to_rgb565(g);
+        ui->dirty = false;
         return;
     }
 
-    m0_gfx_clear(g, ui->theme_cur.surface);
-
     float trans_raw = ui->trans_spring.value;
     float trans_t = clampf(trans_raw, 0.0f, 1.0f);
+    if (trans_t < 0.999f && list_item_count_for_tab(ui, ui->lib_tab) <= 0) {
+        m0_gfx_clear(g, ui->theme_cur.surface);
+    }
     render_list_background(ui, trans_t);
     render_alphabet_jump_hud(ui, ui->index_hud_spring.value);
     render_now_playing_and_morph(ui, trans_raw);
@@ -6637,6 +6743,7 @@ void m0_ui_render(m0_ui *ui) {
 
     m0_gfx_dim_screen(g, ui->brightness);
     m0_gfx_convert_to_rgb565(g);
+    ui->dirty = false;
 }
 
 /* -------------------- Atomic State Persistence (Round 16) -------------------- */
@@ -6848,12 +6955,13 @@ void m0_ui_print_memory_budget(const m0_ui *ui) {
     size_t cov_b    = sizeof(ui->covers);
     size_t rcov_b   = sizeof(ui->real_cover);
     size_t tcov_b   = sizeof(ui->tab_out_cover);
+    size_t bgc_b    = sizeof(ui->bg_scaled);
     size_t qt_b     = sizeof(ui->qthumb_px);
     size_t glyph_b  = sizeof(ui->gfx.glyph_cache);
     size_t theme_b  = sizeof(ui->album_themes) + sizeof(ui->theme_from) +
                       sizeof(ui->theme_to) + sizeof(ui->theme_cur);
     size_t total_b  = sizeof(*ui);
-    size_t state_b  = total_b - (fb32_b + fb16_b + cov_b + rcov_b + tcov_b + qt_b + glyph_b + theme_b);
+    size_t state_b  = total_b - (fb32_b + fb16_b + cov_b + rcov_b + tcov_b + bgc_b + qt_b + glyph_b + theme_b);
 
     printf("[M0Pro Memory Budget] Target Hardware: X1000E 64 MB RAM (UI Core Budget < 1.50 MB)\n");
     printf("  - Logical Framebuffer (240x240 ARGB32): %7zu B (%.1f KB)\n", fb32_b, (double)fb32_b / 1024.0);
@@ -6864,6 +6972,7 @@ void m0_ui_print_memory_budget(const m0_ui *ui) {
            M0_COVER_SIZE, M0_COVER_SIZE, rcov_b, (double)rcov_b / 1024.0);
     printf("  - Tab Switch Cover    (1x %dx%d)    : %7zu B (%.1f KB)\n",
            M0_COVER_SIZE, M0_COVER_SIZE, tcov_b, (double)tcov_b / 1024.0);
+    printf("  - Cached Bg Scaled    (1x 240x240)    : %7zu B (%.1f KB)\n", bgc_b, (double)bgc_b / 1024.0);
     printf("  - Queue Thumbnails    (%dx %dx%d)     : %7zu B (%.1f KB)\n",
            M0_QTHUMB_SLOTS, M0_QTHUMB_SIZE, M0_QTHUMB_SIZE, qt_b, (double)qt_b / 1024.0);
     printf("  - Glyph LRU Pool      (%d slots)     : %7zu B (%.1f KB)\n",

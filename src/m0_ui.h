@@ -196,6 +196,14 @@ typedef struct {
     float tab_trans_t;
     m0_lib_tab tab_out_tab;
     int tab_out_cursor;
+    bool tab_decode_pending;
+    int tab_decode_tid;
+    /* Pre-scaled 240x240 full-bleed background cache (+225 KB: steady-state blit = single memcpy!) */
+    uint32_t bg_scaled[M0_W * M0_H];
+    const uint32_t *bg_scaled_src;
+    uint32_t bg_scaled_gen;
+    uint32_t cover_gen;
+    bool dirty;
     /* Tiny 7-slot 44x44 LRU thumbnail cache for Play Queue visible rows (52.9 KB total) */
     uint32_t qthumb_px[M0_QTHUMB_SLOTS][M0_QTHUMB_SIZE * M0_QTHUMB_SIZE];
     int qthumb_track[M0_QTHUMB_SLOTS];
@@ -405,6 +413,7 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font);
 void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt);
 void m0_ui_update(m0_ui *ui, float dt);
 void m0_ui_render(m0_ui *ui);
+bool m0_ui_needs_redraw(const m0_ui *ui);
 
 /* Feed a raw hciplayer "/tmp/sock_play" frame (without outer '{' '}'), e.g.
  *   "mcl-getspectrum\\12|45|68|..."  or  "mcl-getuvmeter\\42|38"

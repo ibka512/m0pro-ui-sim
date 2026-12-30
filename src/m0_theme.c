@@ -11,9 +11,21 @@ static inline float clampf(float v, float lo, float hi) {
     return v;
 }
 
-static float srgb_to_linear(float c) {
-    if (c <= 0.04045f) return c / 12.92f;
-    return powf((c + 0.055f) / 1.055f, 2.4f);
+static float g_srgb_lut[256];
+static bool g_srgb_lut_ready = false;
+
+static void ensure_srgb_lut(void) {
+    if (g_srgb_lut_ready) return;
+    for (int i = 0; i < 256; i++) {
+        float c = (float)i / 255.0f;
+        g_srgb_lut[i] = (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+    }
+    g_srgb_lut_ready = true;
+}
+
+static inline float srgb_u8_to_linear(uint32_t u) {
+    ensure_srgb_lut();
+    return g_srgb_lut[u & 0xFFu];
 }
 
 static float linear_to_srgb(float c) {
@@ -27,9 +39,9 @@ typedef struct {
 } oklab_t;
 
 static oklab_t rgb_to_oklab(uint32_t argb) {
-    float r = srgb_to_linear((float)((argb >> 16) & 0xFFu) / 255.0f);
-    float g = srgb_to_linear((float)((argb >> 8) & 0xFFu) / 255.0f);
-    float b = srgb_to_linear((float)(argb & 0xFFu) / 255.0f);
+    float r = srgb_u8_to_linear((argb >> 16) & 0xFFu);
+    float g = srgb_u8_to_linear((argb >> 8) & 0xFFu);
+    float b = srgb_u8_to_linear(argb & 0xFFu);
 
     float l = 0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b;
     float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
@@ -131,9 +143,9 @@ uint32_t m0_color_lerp_oklab(uint32_t c0, uint32_t c1, float t) {
 }
 
 static float relative_luminance(uint32_t argb) {
-    float r = srgb_to_linear((float)((argb >> 16) & 0xFFu) / 255.0f);
-    float g = srgb_to_linear((float)((argb >> 8) & 0xFFu) / 255.0f);
-    float b = srgb_to_linear((float)(argb & 0xFFu) / 255.0f);
+    float r = srgb_u8_to_linear((argb >> 16) & 0xFFu);
+    float g = srgb_u8_to_linear((argb >> 8) & 0xFFu);
+    float b = srgb_u8_to_linear(argb & 0xFFu);
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
 }
 
@@ -200,7 +212,7 @@ void m0_theme_from_cover(const uint32_t *argb, int size, m0_theme *out) {
     float bin_chroma_sum[36] = {0};
     float bin_weight_sum[36] = {0};
 
-    int step = (size >= 64) ? 2 : 1;
+    int step = (size >= 64) ? 4 : 1;
     for (int y = 0; y < size; y += step) {
         for (int x = 0; x < size; x += step) {
             oklab_t lab = rgb_to_oklab(argb[y * size + x]);
