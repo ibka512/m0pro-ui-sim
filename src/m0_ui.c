@@ -1,4 +1,5 @@
 #include "m0_ui.h"
+#include "m0_i18n.h"
 #include "m0_lyrics_tag.h"
 #include "m0_reader_books.h"
 
@@ -90,10 +91,10 @@ static const char *g_folder_initials[M0_FOLDER_COUNT] = {"W", "Z", "S", "H", "D"
 #endif
 
 static const char *g_pl_presets[6] = {
-    "睡前听", "通勤路上", "学习BGM", "雨天独处", "跑步律动", "午后爵士"
+    TR("睡前听", "Sleep"), TR("通勤路上", "Commute"), TR("学习BGM", "Focus"), TR("雨天独处", "Rainy"), TR("跑步律动", "Run"), TR("午后爵士", "Jazz")
 };
 
-static const char *g_eq_preset_names[6] = {"关闭", "流行", "摇滚", "人声", "爵士", "自定义"};
+static const char *g_eq_preset_names[6] = {TR("关闭", "Off"), TR("流行", "Pop"), TR("摇滚", "Rock"), TR("人声", "Vocal"), TR("爵士", "Jazz"), TR("自定义", "Custom")};
 static const int g_eq_preset_curves[5][5] = {
     { 0,  0,  0,  0,  0}, /* 关闭 */
     { 3,  2,  0,  2,  3}, /* 流行 */
@@ -104,14 +105,14 @@ static const int g_eq_preset_curves[5][5] = {
 static const char *g_eq_band_labels[5] = {"60", "230", "910", "3.6k", "14k"};
 
 static const char *g_dac_filters[2] = {
-    "快滚降线性",
-    "混合快滚降",
+    TR("快滚降线性", "Fast Lin"),
+    TR("混合快滚降", "Hybrid"),
 };
 
 static const char *g_bt_codec_names[4] = {"LDAC", "aptX", "AAC", "SBC"};
 static const char *g_bt_devices[3] = {"Sony WH-1000XM5", "AirPods Pro 2", "iPhone 16 Pro"};
-static const char *g_ws_labels[4] = {"关闭", "暂停", "下一曲", "上一曲"};
-static const char *g_ws_full_names[4] = {"关闭", "播放/暂停", "下一曲", "上一曲"};
+static const char *g_ws_labels[4] = {TR("关闭", "Off"), TR("暂停", "Pause"), TR("下一曲", "Next"), TR("上一曲", "Prev")};
+static const char *g_ws_full_names[4] = {TR("关闭", "Off"), TR("播放/暂停", "Play/Pause"), TR("下一曲", "Next"), TR("上一曲", "Prev")};
 
 #if M0_ENABLE_DEMO_DATA
 static const m0_track g_tracks[M0_TRACK_COUNT] = {
@@ -489,13 +490,13 @@ static int create_playlist(m0_ui *ui, const char *name) {
         if (!ui->playlists[i].active) { slot = i; break; }
     }
     if (slot < 0) {
-        show_toast(ui, "最多创建 6 个自建歌单");
+        show_toast(ui, TR("最多创建 6 个自建歌单", "Max 6 playlists"));
         return -1;
     }
     memset(&ui->playlists[slot], 0, sizeof(ui->playlists[slot]));
     ui->playlists[slot].active = true;
     snprintf(ui->playlists[slot].name, sizeof(ui->playlists[slot].name), "%s", name);
-    show_toast(ui, "已创建新歌单");
+    show_toast(ui, TR("已创建新歌单", "Playlist created"));
     return slot;
 }
 
@@ -503,7 +504,7 @@ static void toggle_track_in_playlist(m0_ui *ui, int slot, int tid) {
     if (slot < 0 || slot >= M0_MAX_PLAYLISTS || !ui->playlists[slot].active) return;
     if (tid < 0 || tid >= M0_REAL_MAX_TRACKS) return;
     ui->playlists[slot].tracks[tid] = !ui->playlists[slot].tracks[tid];
-    show_toast(ui, ui->playlists[slot].tracks[tid] ? "已加入歌单" : "已从歌单移出");
+    show_toast(ui, ui->playlists[slot].tracks[tid] ? TR("已加入歌单", "Added to list") : TR("已从歌单移出", "Removed"));
 }
 
 static bool preset_name_used(const m0_ui *ui, const char *name) {
@@ -524,7 +525,7 @@ static void delete_playlist(m0_ui *ui, int slot) {
         ui->list_cursor = 0;
         m0_spring_snap(&ui->wheel_scroll_spring, 0.0f);
     }
-    show_toast(ui, "已删除歌单");
+    show_toast(ui, TR("已删除歌单", "Playlist deleted"));
 }
 
 static int count_folder_tracks(const m0_ui *ui, int folder_row) {
@@ -727,7 +728,7 @@ static void parse_real_track_meta(const char *path, char *artist, size_t acap, c
         }
         if (title && tcap > 0) snprintf(title, tcap, "%s", sep + skip);
     } else {
-        if (artist && acap > 0) snprintf(artist, acap, "TF 卡本地");
+        if (artist && acap > 0) snprintf(artist, acap, TR("TF 卡本地", "Local TF"));
         if (title && tcap > 0) snprintf(title, tcap, "%s", stem);
     }
 }
@@ -967,7 +968,7 @@ void m0_ui_trigger_power_button(m0_ui *ui, m0_power_action action) {
     if (ui->power_confirm_action == action && ui->power_confirm_timer > 0.0f) {
         ui->power_confirm_action = M0_POWER_NONE;
         ui->power_confirm_timer = 0.0f;
-        show_toast(ui, (action == M0_POWER_POWEROFF) ? "正在安全关机..." : "正在重启回 Rockbox...");
+        show_toast(ui, (action == M0_POWER_POWEROFF) ? TR("正在安全关机...", "Powering off...") : TR("正在重启回 Rockbox...", "Rebooting Rockbox..."));
         if (ui->power_cb) {
             ui->power_cb(ui->power_cb_ctx, action);
         }
@@ -975,7 +976,7 @@ void m0_ui_trigger_power_button(m0_ui *ui, m0_power_action action) {
     }
     ui->power_confirm_action = action;
     ui->power_confirm_timer = 3.0f;
-    show_toast(ui, (action == M0_POWER_POWEROFF) ? "再点一次确认关机" : "再点一次确认重启");
+    show_toast(ui, (action == M0_POWER_POWEROFF) ? TR("再点一次确认关机", "Tap again: Off") : TR("再点一次确认重启", "Tap again: Reboot"));
 }
 
 static int find_track_in_visible_list(const m0_ui *ui, int track_idx) {
@@ -1443,7 +1444,7 @@ static void trigger_volume(m0_ui *ui, int delta) {
 
 static void cycle_play_mode(m0_ui *ui) {
     ui->play_mode = (m0_play_mode)(((int)ui->play_mode + 1) % 3);
-    static const char *mode_msg[3] = {"播放模式：列表循环", "播放模式：单曲循环", "播放模式：随机播放"};
+    static const char *mode_msg[3] = {TR("播放模式：列表循环", "Mode: Repeat All"), TR("播放模式：单曲循环", "Mode: Repeat One"), TR("播放模式：随机播放", "Mode: Shuffle")};
     show_toast(ui, mode_msg[(int)ui->play_mode]);
 }
 
@@ -1451,7 +1452,7 @@ static void toggle_favorite(m0_ui *ui, int track_idx) {
     int cnt = m0_ui_track_count(ui);
     if (track_idx < 0 || track_idx >= cnt || track_idx >= M0_REAL_MAX_TRACKS) return;
     ui->favorites[track_idx] = !ui->favorites[track_idx];
-    show_toast(ui, ui->favorites[track_idx] ? "已加入我喜欢" : "已取消收藏");
+    show_toast(ui, ui->favorites[track_idx] ? TR("已加入我喜欢", "Favorited") : TR("已取消收藏", "Unfavorited"));
 }
 
 static void cycle_sleep_timer(m0_ui *ui) {
@@ -1590,7 +1591,7 @@ static void reset_default_settings(m0_ui *ui) {
     ui->vol_limit = 100;
     ui->wheel_dbl_action = M0_WS_PLAY_PAUSE;
     ui->wheel_tpl_action = M0_WS_NEXT;
-    show_toast(ui, "已恢复默认偏好设置");
+    show_toast(ui, TR("已恢复默认偏好设置", "Prefs reset"));
 }
 
 static void queue_promote_next(m0_ui *ui, int slot) {
@@ -1603,7 +1604,7 @@ static void queue_promote_next(m0_ui *ui, int slot) {
     ui->queue_cursor = 1;
     if (ui->reduced_motion) m0_spring_snap(&ui->queue_wheel_spring, 1.0f);
     else m0_spring_set_target(&ui->queue_wheel_spring, 1.0f);
-    show_toast(ui, "已置顶为下一首播放");
+    show_toast(ui, TR("已置顶为下一首播放", "Moved up next"));
 }
 
 static void promote_track_to_next(m0_ui *ui, int tid) {
@@ -1613,7 +1614,7 @@ static void promote_track_to_next(m0_ui *ui, int tid) {
         rebuild_queue(ui);
     }
     if (tid == ui->active_track) {
-        show_toast(ui, "正在播放这首歌");
+        show_toast(ui, TR("正在播放这首歌", "Now playing"));
         return;
     }
     int found = -1;
@@ -1621,7 +1622,7 @@ static void promote_track_to_next(m0_ui *ui, int tid) {
         if (ui->queue_order[i] == tid) { found = i; break; }
     }
     if (found == 1) {
-        show_toast(ui, "已是下一首播放");
+        show_toast(ui, TR("已是下一首播放", "Already up next"));
         return;
     }
     if (found >= 2) {
@@ -1635,7 +1636,7 @@ static void promote_track_to_next(m0_ui *ui, int tid) {
     ui->queue_order[1] = tid;
     ui->queue_count = new_cnt;
     ui->queue_cursor = 1;
-    show_toast(ui, "已置顶为下一首播放");
+    show_toast(ui, TR("已置顶为下一首播放", "Moved up next"));
 }
 
 static const char *list_row_initial(const m0_ui *ui, int row) {
@@ -1753,7 +1754,7 @@ static void perform_edge_back(m0_ui *ui) {
 static void cycle_clock_face(m0_ui *ui) {
     ui->clock_face = (ui->clock_face + 1) % 3;
     if (!ui->screen_locked) {
-        static const char *cf_msg[3] = {"表盘：极简数字", "表盘：经典指针", "表盘：封面色晕"};
+        static const char *cf_msg[3] = {TR("表盘：极简数字", "Face: Digital"), TR("表盘：经典指针", "Face: Analog"), TR("表盘：封面色晕", "Face: Glow")};
         show_toast(ui, cf_msg[ui->clock_face]);
     }
 }
@@ -2039,18 +2040,18 @@ static void reader_toggle_bookmark(m0_ui *ui) {
             ui->reader_bm_page[b][i] = ui->reader_bm_page[b][i + 1];
         }
         ui->reader_bm_count[b]--;
-        show_toast(ui, "已移除本页书签");
+        show_toast(ui, TR("已移除本页书签", "Bookmark removed"));
         return;
     }
     if (ui->reader_bm_count[b] >= 8) {
-        show_toast(ui, "本书最多保存 8 个书签");
+        show_toast(ui, TR("本书最多保存 8 个书签", "Max 8 bookmarks"));
         return;
     }
     int idx = ui->reader_bm_count[b]++;
     ui->reader_bm_offset[b][idx] = ui->reader_page_starts[pg];
     ui->reader_bm_page[b][idx] = pg;
     char msg[48];
-    snprintf(msg, sizeof(msg), "已添加书签：第 %d 页", pg + 1);
+    snprintf(msg, sizeof(msg), TR("已添加书签：第 %d 页", "Bookmarked p.%d"), pg + 1);
     show_toast(ui, msg);
 }
 
@@ -2092,7 +2093,7 @@ static void reader_open_chapters(m0_ui *ui) {
     if (ui->reader_dirty) reader_ensure_pages(ui);
     int b = ui->reader_book;
     if (ui->reader_chap_count <= 0 && ui->reader_bm_count[b] <= 0) {
-        show_toast(ui, "本书未检测到章节标题");
+        show_toast(ui, TR("本书未检测到章节标题", "No chapters found"));
         return;
     }
     ui->reader_chap_tab = (ui->reader_chap_count > 0) ? 0 : 1;
@@ -2234,17 +2235,17 @@ static void execute_wheel_shortcut(m0_ui *ui, m0_wheel_shortcut act) {
     if (act == M0_WS_PLAY_PAUSE) {
         set_playing(ui, !ui->playing);
         if (!ui->screen_locked) {
-            show_toast(ui, ui->playing ? "快捷：播放" : "快捷：暂停");
+            show_toast(ui, ui->playing ? TR("快捷：播放", "Quick: Play") : TR("快捷：暂停", "Quick: Pause"));
         }
     } else if (act == M0_WS_NEXT) {
         switch_track(ui, 1, 118.0f, false);
         if (!ui->screen_locked) {
-            show_toast(ui, "快捷：下一曲");
+            show_toast(ui, TR("快捷：下一曲", "Quick: Next"));
         }
     } else if (act == M0_WS_PREV) {
         switch_track(ui, -1, -118.0f, false);
         if (!ui->screen_locked) {
-            show_toast(ui, "快捷：上一曲");
+            show_toast(ui, TR("快捷：上一曲", "Quick: Prev"));
         }
     }
 }
@@ -2264,7 +2265,7 @@ static void execute_power_single(m0_ui *ui) {
     if (ui->screen_locked) {
         ui->screen_locked = false;
         ui->idle_timer = 0.0f;
-        show_toast(ui, "已唤醒屏幕");
+        show_toast(ui, TR("已唤醒屏幕", "Screen on"));
     } else {
         ui->screen_locked = true;
         ui->vol_hold_timer = 0.0f;
@@ -2898,7 +2899,7 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->recent_tracks[2] = 4;
     ui->recent_count = 3;
     ui->playlists[0].active = true;
-    snprintf(ui->playlists[0].name, sizeof(ui->playlists[0].name), "深夜独听");
+    snprintf(ui->playlists[0].name, sizeof(ui->playlists[0].name), TR("深夜独听", "Late Night"));
     ui->playlists[0].tracks[1] = true;
     ui->playlists[0].tracks[4] = true;
     ui->playlists[0].tracks[6] = true;
@@ -3138,7 +3139,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             ui->enter_click_timer = 0.0f;
             ui->pwr_click_count = 0;
             ui->pwr_click_timer = 0.0f;
-            show_toast(ui, "已唤醒屏幕");
+            show_toast(ui, TR("已唤醒屏幕", "Screen on"));
         }
         return;
     }
@@ -3185,7 +3186,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 break;
             case M0_KEY_CHARGING:
                 ui->charging = !ui->charging;
-                show_toast(ui, ui->charging ? "已模拟接入充电" : "已模拟断开充电");
+                show_toast(ui, ui->charging ? TR("已模拟接入充电", "Charging (sim)") : TR("已模拟断开充电", "Unplugged (sim)"));
                 break;
             case M0_KEY_QUEUE:
                 if (ui->qs_spring.target > 0.5f) {
@@ -3253,7 +3254,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 break;
             case M0_KEY_REDUCED_MOTION:
                 ui->reduced_motion = !ui->reduced_motion;
-                show_toast(ui, ui->reduced_motion ? "已开启减弱动态效果" : "已恢复弹簧动效");
+                show_toast(ui, ui->reduced_motion ? TR("已开启减弱动态效果", "Reduced motion ON") : TR("已恢复弹簧动效", "Motion restored"));
                 break;
             default:
                 break;
@@ -3285,13 +3286,13 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                             int slot = create_playlist(ui, g_pl_presets[idx]);
                             if (slot >= 0 && ui->pl_picker_track >= 0) {
                                 ui->playlists[slot].tracks[ui->pl_picker_track] = true;
-                                show_toast(ui, "已创建并加入该歌");
+                                show_toast(ui, TR("已创建并加入该歌", "Created & added"));
                             }
                             ui->pl_create_open = false;
                             ui->pl_picker_open = false;
                             ui->pl_picker_track = -1;
                         } else {
-                            show_toast(ui, "这个歌单名已存在");
+                            show_toast(ui, TR("这个歌单名已存在", "Name exists"));
                         }
                     }
                 }
@@ -3487,14 +3488,14 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 if (ev->y < 36.0f && ev->x >= 170.0f) {
                     ui->bt_scanning = true;
                     ui->bt_scan_timer = 1.6f;
-                    show_toast(ui, "正在扫描蓝牙设备...");
+                    show_toast(ui, TR("正在扫描蓝牙设备...", "Scanning BT..."));
                 } else if (ev->y >= 38.0f && ev->y <= 68.0f) {
                     set_bt_mode(ui, (ev->x < 120.0f) ? M0_BT_TX : M0_BT_RX);
                 } else if (ev->y >= 74.0f && ev->y <= 104.0f) {
                     int c = (int)((ev->x - 10.0f) / 55.5f);
                     if (c >= 0 && c < 4) {
                         if (ui->bt_mode == M0_BT_RX && c == M0_BT_CODEC_APTX) {
-                            show_toast(ui, "aptX 仅支持发射模式");
+                            show_toast(ui, TR("aptX 仅支持发射模式", "aptX is Tx only"));
                         } else {
                             ui->bt_codec = (m0_bt_codec)c;
                         }
@@ -3531,7 +3532,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     int cf = (int)((ev->x - 10.0f) / 73.3f);
                     if (cf >= 0 && cf < 3) {
                         ui->clock_face = cf;
-                        static const char *cf_msg[3] = {"表盘：极简数字", "表盘：经典指针", "表盘：封面色晕"};
+                        static const char *cf_msg[3] = {TR("表盘：极简数字", "Face: Digital"), TR("表盘：经典指针", "Face: Analog"), TR("表盘：封面色晕", "Face: Glow")};
                         show_toast(ui, cf_msg[cf]);
                     }
                 } else if (ev->y >= 136.0f && ev->y <= 178.0f) {
@@ -4151,7 +4152,7 @@ bool m0_ui_apply_ipc_reply(m0_ui *ui, const char *frame) {
     if (strcmp(frame, "player-status\\error") == 0) {
         if (ui->real_tracks_active) {
             set_playing(ui, false);
-            show_toast(ui, "音频播放出错");
+            show_toast(ui, TR("音频播放出错", "Audio error"));
         }
         return true;
     }
@@ -4314,7 +4315,7 @@ void m0_ui_update(m0_ui *ui, float dt) {
             ui->screen_locked = true;
             ui->vol_hold_timer = 0.0f;
             m0_spring_snap(&ui->vol_spring, 0.0f);
-            show_toast(ui, "睡眠定时结束，已暂停并熄屏");
+            show_toast(ui, TR("睡眠定时结束，已暂停并熄屏", "Sleep timer done"));
         }
     }
 
@@ -4335,9 +4336,9 @@ void m0_ui_update(m0_ui *ui, float dt) {
             ui->bt_scanning = false;
             ui->bt_scan_timer = 0.0f;
 #if M0_ENABLE_DEMO_DATA
-            show_toast(ui, "已发现 3 台蓝牙设备");
+            show_toast(ui, TR("已发现 3 台蓝牙设备", "3 BT devices found"));
 #else
-            show_toast(ui, "蓝牙扫描待接入");
+            show_toast(ui, TR("蓝牙扫描待接入", "BT scan WIP"));
 #endif
         }
     }
@@ -4348,12 +4349,12 @@ void m0_ui_update(m0_ui *ui, float dt) {
             ui->lib_scan_prog = 1.0f;
 #if M0_ENABLE_DEMO_DATA
             if (use_demo_catalog(ui)) {
-                show_toast(ui, "扫卡完成：12 首 · 5 张专辑");
+                show_toast(ui, TR("扫卡完成：12 首 · 5 张专辑", "Scan: 12 trk · 5 alb"));
             } else
 #endif
             {
                 char msg[48];
-                snprintf(msg, sizeof(msg), "当前曲库：%d 首", m0_ui_track_count(ui));
+                snprintf(msg, sizeof(msg), TR("当前曲库：%d 首", "Library: %d tracks"), m0_ui_track_count(ui));
                 show_toast(ui, msg);
             }
         }
@@ -4588,10 +4589,10 @@ static void render_library_header(m0_ui *ui, float alpha) {
                 tag_title = ui->real_catalog->artist_names[ui->filter_id];
                 cnt = (int)ui->real_catalog->artist_track_cnt[ui->filter_id];
             } else {
-                tag_title = "音乐人";
+                tag_title = TR("音乐人", "Artists");
                 cnt = 0;
             }
-            kind_lbl = "音乐人";
+            kind_lbl = TR("音乐人", "Artists");
         } else if (ui->filter_mode == M0_FILTER_ALBUM) {
             if (use_demo_catalog(ui)) {
 #if M0_ENABLE_DEMO_DATA
@@ -4602,32 +4603,32 @@ static void render_library_header(m0_ui *ui, float alpha) {
                 tag_title = ui->real_catalog->album_names[ui->filter_id];
                 cnt = (int)ui->real_catalog->album_track_cnt[ui->filter_id];
             } else {
-                tag_title = "专辑";
+                tag_title = TR("专辑", "Albums");
                 cnt = 0;
             }
-            kind_lbl = "专辑";
+            kind_lbl = TR("专辑", "Albums");
         } else if (ui->filter_mode == M0_FILTER_FAVORITES) {
-            tag_title = "我喜欢";
-            kind_lbl = "收藏";
+            tag_title = TR("我喜欢", "Favorites");
+            kind_lbl = TR("收藏", "Favs");
             cnt = count_favorite_tracks(ui);
         } else if (ui->filter_mode == M0_FILTER_RECENT) {
-            tag_title = "最近播放";
-            kind_lbl = "历史";
+            tag_title = TR("最近播放", "Recent");
+            kind_lbl = TR("历史", "Recent");
             cnt = ui->recent_count;
         } else if (ui->filter_mode == M0_FILTER_PLAYLIST) {
             int slot = ui->filter_id;
             tag_title = (slot >= 0 && slot < M0_MAX_PLAYLISTS && ui->playlists[slot].active)
-                            ? ui->playlists[slot].name : "歌单";
-            kind_lbl = "歌单";
+                            ? ui->playlists[slot].name : TR("歌单", "Playlist");
+            kind_lbl = TR("歌单", "Playlist");
             cnt = count_single_playlist_tracks(ui, slot);
         } else {
 #if M0_ENABLE_DEMO_DATA
             int fidx = ui->filter_id + 3;
-            tag_title = (fidx >= 0 && fidx < M0_FOLDER_COUNT) ? g_folder_names[fidx] : "目录";
+            tag_title = (fidx >= 0 && fidx < M0_FOLDER_COUNT) ? g_folder_names[fidx] : TR("目录", "Folder");
 #else
-            tag_title = "目录";
+            tag_title = TR("目录", "Folder");
 #endif
-            kind_lbl = "目录";
+            kind_lbl = TR("目录", "Folder");
             cnt = count_folder_tracks(ui, ui->filter_id + 2 + active_playlist_count(ui));
         }
         if (ui->filter_mode == M0_FILTER_PLAYLIST) {
@@ -4635,7 +4636,7 @@ static void render_library_header(m0_ui *ui, float alpha) {
                              18, M0_WEIGHT_SEMIBOLD, with_alpha(th->on_surface, alpha), M0_ALIGN_LEFT);
             m0_gfx_fill_rrect(g, 174.0f, SEG_Y + 2.0f, 56.0f, 28.0f, 12.0f,
                               with_alpha(0xFF4E1D28u, alpha));
-            m0_gfx_draw_utf8(g, 202.0f, SEG_Y + 9.0f, 52.0f, "删歌单",
+            m0_gfx_draw_utf8(g, 202.0f, SEG_Y + 9.0f, 52.0f, TR("删歌单", "Del PL"),
                              12, M0_WEIGHT_MEDIUM, with_alpha(0xFFFF8A97u, alpha), M0_ALIGN_CENTER);
             return;
         }
@@ -4673,7 +4674,7 @@ static void render_library_header(m0_ui *ui, float alpha) {
     m0_gfx_fill_rrect(g, px, py, pw, ph, ph * 0.5f,
                       with_alpha(th->primary_container, alpha));
 
-    static const char *tab_labels[4] = {"曲目", "音乐人", "专辑", "文件夹"};
+    static const char *tab_labels[4] = {TR("曲目", "Tracks"), TR("音乐人", "Artists"), TR("专辑", "Albums"), TR("文件夹", "Folders")};
     for (int i = 0; i < 4; i++) {
         float cx = bar_x + 3.0f + ((float)i + 0.5f) * seg_w;
         bool active = (i == (int)ui->lib_tab);
@@ -4797,12 +4798,12 @@ static void render_arc_tab_pill(m0_ui *ui, float alpha, float shift_x) {
     if (ui->filter_mode == M0_FILTER_PLAYLIST) {
         m0_gfx_fill_rrect(g, 10.0f + shift_x, 206.0f, 72.0f, 24.0f, 12.0f,
                           with_alpha(0xFF4E1D28u, 0.88f * alpha));
-        m0_gfx_draw_utf8(g, 46.0f + shift_x, 211.0f, 68.0f, "删除歌单", 12, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 46.0f + shift_x, 211.0f, 68.0f, TR("删除歌单", "Delete PL"), 12, M0_WEIGHT_SEMIBOLD,
                          with_alpha(0xFFFF8A97u, alpha), M0_ALIGN_CENTER);
         return;
     }
     if (ui->filter_mode != M0_FILTER_NONE) return;
-    static const char *tab_labels[4] = {"曲目", "音乐人", "专辑", "文件夹"};
+    static const char *tab_labels[4] = {TR("曲目", "Tracks"), TR("音乐人", "Artists"), TR("专辑", "Albums"), TR("文件夹", "Folders")};
     int ti = (int)ui->lib_tab;
     if (ui->tab_trans_active) {
         float tt = clampf(ui->tab_trans_t, 0.0f, 1.0f);
@@ -4920,13 +4921,13 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
     if (n <= 0) {
         if (panel_alpha <= 0.008f) return;
         const char *empty_title = (ui->filter_mode == M0_FILTER_NONE && draw_tab == M0_TAB_TRACKS)
-                                      ? "未找到音频文件"
-                                      : "暂无曲目";
+                                      ? TR("未找到音频文件", "No audio files found")
+                                      : TR("暂无曲目", "No Tracks");
         const char *empty_hint = (ui->filter_mode == M0_FILTER_PLAYLIST)
-                                     ? "长按歌曲可加入歌单"
+                                     ? TR("长按歌曲可加入歌单", "Hold track to add PL")
                                      : ((ui->filter_mode == M0_FILTER_NONE)
-                                            ? "请把音乐放入 TF 卡"
-                                            : "点返回切换其他列表");
+                                            ? TR("请把音乐放入 TF 卡", "Copy music to TF card")
+                                            : TR("点返回切换其他列表", "Back to switch list"));
         m0_gfx_fill_circle(g, 120.0f, 88.0f, 18.0f, with_alpha(th->surface_container, panel_alpha));
         m0_icon_note(g, 120.0f, 88.0f, 18.0f, with_alpha(th->on_surface_variant, panel_alpha * 0.85f));
         m0_gfx_draw_utf8(g, 120.0f, 116.0f, 216.0f, empty_title,
@@ -5004,13 +5005,13 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
 #if M0_ENABLE_DEMO_DATA
                 if (row < M0_ARTIST_COUNT) {
                     title = g_artists[row].name;
-                    snprintf(sub, sizeof(sub), "%d 首 · %d 张专辑",
+                    snprintf(sub, sizeof(sub), TR("%d 首 · %d 张专辑", "%d tracks · %d alb"),
                              count_artist_tracks(ui, row), count_artist_albums(ui, row));
                 }
 #endif
             } else if (ui->real_catalog && row < ui->real_catalog->artist_count) {
                 title = ui->real_catalog->artist_names[row];
-                snprintf(sub, sizeof(sub), "%u 首 · %u 张专辑",
+                snprintf(sub, sizeof(sub), TR("%u 首 · %u 张专辑", "%u tracks · %u alb"),
                          (unsigned)ui->real_catalog->artist_track_cnt[row],
                          (unsigned)ui->real_catalog->artist_album_cnt[row]);
             }
@@ -5019,16 +5020,16 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
 #if M0_ENABLE_DEMO_DATA
                 if (row < M0_ALBUM_COUNT) {
                     title = g_albums[row].title;
-                    snprintf(sub, sizeof(sub), "%s · %d 首",
+                    snprintf(sub, sizeof(sub), TR("%s · %d 首", "%s · %d"),
                              g_artists[g_albums[row].artist_idx].name, count_album_tracks(ui, row));
                 }
 #endif
             } else if (ui->real_catalog && row < ui->real_catalog->album_count) {
                 uint16_t ai = ui->real_catalog->album_artist[row];
                 const char *aname = (ai < (uint16_t)ui->real_catalog->artist_count && ui->real_catalog->artist_names[ai])
-                                        ? ui->real_catalog->artist_names[ai] : "TF 卡";
+                                        ? ui->real_catalog->artist_names[ai] : TR("TF 卡", "TF Card");
                 title = ui->real_catalog->album_names[row];
-                snprintf(sub, sizeof(sub), "%s · %u 首", aname,
+                snprintf(sub, sizeof(sub), TR("%s · %u 首", "%s · %u"), aname,
                          (unsigned)ui->real_catalog->album_track_cnt[row]);
             }
         } else { /* M0_TAB_FOLDERS */
@@ -5036,22 +5037,22 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
             int tf_start = 2 + plc;
             int demo_dirs = use_demo_catalog(ui) ? 3 : 0;
             if (row == 0) {
-                title = "我喜欢";
-                snprintf(sub, sizeof(sub), "收藏 · %d 首", count_favorite_tracks(ui));
+                title = TR("我喜欢", "Favorites");
+                snprintf(sub, sizeof(sub), TR("收藏 · %d 首", "Favs · %d"), count_favorite_tracks(ui));
             } else if (row == 1) {
-                title = "最近播放";
-                snprintf(sub, sizeof(sub), "历史 · %d 首", ui->recent_count);
+                title = TR("最近播放", "Recent");
+                snprintf(sub, sizeof(sub), TR("历史 · %d 首", "Recent · %d"), ui->recent_count);
             } else if (row < tf_start) {
                 int slot = nth_active_playlist_slot(ui, row - 2);
-                title = (slot >= 0) ? ui->playlists[slot].name : "歌单";
-                snprintf(sub, sizeof(sub), "歌单 · %d 首", count_single_playlist_tracks(ui, slot));
+                title = (slot >= 0) ? ui->playlists[slot].name : TR("歌单", "Playlist");
+                snprintf(sub, sizeof(sub), TR("歌单 · %d 首", "PL · %d"), count_single_playlist_tracks(ui, slot));
             } else if (demo_dirs > 0 && row < tf_start + demo_dirs) {
 #if M0_ENABLE_DEMO_DATA
                 title = g_folder_names[3 + (row - tf_start)];
-                snprintf(sub, sizeof(sub), "目录 · %d 首", count_folder_tracks(ui, row));
+                snprintf(sub, sizeof(sub), TR("目录 · %d 首", "Dir · %d"), count_folder_tracks(ui, row));
 #endif
             } else {
-                title = "新建歌单";
+                title = TR("新建歌单", "New Playlist");
                 snprintf(sub, sizeof(sub), "%d/%d", plc, M0_MAX_PLAYLISTS);
             }
         }
@@ -5191,10 +5192,10 @@ static void render_lyrics_layer(m0_ui *ui, float lyr_t) {
 
     const m0_lyrics_doc *doc = &ui->active_lyrics;
     if (doc->count <= 0) {
-        m0_gfx_draw_utf8(g, 120.0f, LYR_CENTER_Y - 14.0f, 200.0f, "暂无歌词",
+        m0_gfx_draw_utf8(g, 120.0f, LYR_CENTER_Y - 14.0f, 200.0f, TR("暂无歌词", "No Lyrics"),
                          20, M0_WEIGHT_SEMIBOLD, with_alpha(th->on_surface, fade_in * 0.94f),
                          M0_ALIGN_CENTER);
-        m0_gfx_draw_utf8(g, 120.0f, LYR_CENTER_Y + 14.0f, 212.0f, "支持同名 .lrc 或内嵌标签",
+        m0_gfx_draw_utf8(g, 120.0f, LYR_CENTER_Y + 14.0f, 212.0f, TR("支持同名 .lrc 或内嵌标签", "Add .lrc or embedded tag"),
                          14, M0_WEIGHT_REGULAR, with_alpha(th->on_surface_variant, fade_in * 0.85f),
                          M0_ALIGN_CENTER);
     } else {
@@ -5273,12 +5274,12 @@ static void render_lyrics_layer(m0_ui *ui, float lyr_t) {
                      with_alpha(th->on_surface, fade_in), M0_ALIGN_LEFT);
     m0_gfx_draw_utf8(g, 74.0f, 41.5f, 64.0f, m0_ui_track_artist(ui, ui->active_track), 12, M0_WEIGHT_REGULAR,
                      with_alpha(th->on_surface_variant, fade_in), M0_ALIGN_LEFT);
-    const char *src_lbl = (doc->count <= 0) ? "无歌词"
+    const char *src_lbl = (doc->count <= 0) ? TR("无歌词", "No LRC")
                           : ((ui->lyrics_source == M0_LYR_SRC_LRC) ? "LRC"
                              : ((ui->lyrics_source == M0_LYR_SRC_FLAC) ? "FLAC"
                                 : ((ui->lyrics_source == M0_LYR_SRC_ID3)
-                                       ? (ui->lyrics_synced ? "ID3" : "纯文")
-                                       : "内置")));
+                                       ? (ui->lyrics_synced ? "ID3" : TR("纯文", "Text"))
+                                       : TR("内置", "Built-in"))));
     int sbw = m0_gfx_measure_utf8(g, src_lbl, 12, M0_WEIGHT_MEDIUM);
     float pill_w = clampf((float)sbw + 12.0f, 38.0f, 58.0f);
     float pill_x = 194.0f - pill_w;
@@ -5684,9 +5685,9 @@ static void render_np_meta_sheet(m0_ui *ui, float raw_t) {
                               18.0f, 18.0f, 0.0f, 0.0f, with_alpha(sheet_bg, 0.98f * t));
     m0_gfx_fill_rrect(g, 106.0f, sy + 6.0f, 28.0f, 3.0f, 1.5f, with_alpha(0xFFFFFFFFu, 0.30f * t));
 
-    m0_gfx_draw_utf8(g, 14.0f, sy + 14.0f, 110.0f, "跳转到", 13, M0_WEIGHT_MEDIUM,
+    m0_gfx_draw_utf8(g, 14.0f, sy + 14.0f, 110.0f, TR("跳转到", "Go to"), 13, M0_WEIGHT_MEDIUM,
                      with_alpha(th->on_surface_variant, t), M0_ALIGN_LEFT);
-    m0_gfx_draw_utf8(g, 226.0f, sy + 14.0f, 92.0f, "点空白关闭", 12, M0_WEIGHT_REGULAR,
+    m0_gfx_draw_utf8(g, 226.0f, sy + 14.0f, 92.0f, TR("点空白关闭", "Tap outside"), 12, M0_WEIGHT_REGULAR,
                      with_alpha(th->on_surface_variant, 0.72f * t), M0_ALIGN_RIGHT);
 
     /* Card 1: Artist */
@@ -5697,9 +5698,9 @@ static void render_np_meta_sheet(m0_ui *ui, float raw_t) {
     m0_gfx_fill_rrect_corners(g, 30.0f, c1y + 25.4f, 12.0f, 5.4f, 5.0f, 5.0f, 2.0f, 2.0f,
                               with_alpha(th->primary, t));
     char sub1[64];
-    if (acnt > 0) snprintf(sub1, sizeof(sub1), "查看歌手全部歌曲 · %d 首", acnt);
-    else snprintf(sub1, sizeof(sub1), "%s", aid >= 0 ? "查看歌手全部歌曲" : "无歌手信息");
-    m0_gfx_draw_utf8(g, 58.0f, c1y + 6.0f, 146.0f, artist[0] ? artist : "未知音乐人",
+    if (acnt > 0) snprintf(sub1, sizeof(sub1), TR("查看歌手全部歌曲 · %d 首", "All by artist · %d"), acnt);
+    else snprintf(sub1, sizeof(sub1), "%s", aid >= 0 ? TR("查看歌手全部歌曲", "View artist tracks") : TR("无歌手信息", "No artist tag"));
+    m0_gfx_draw_utf8(g, 58.0f, c1y + 6.0f, 146.0f, artist[0] ? artist : TR("未知音乐人", "Unknown Artist"),
                      16, M0_WEIGHT_SEMIBOLD, with_alpha(th->on_surface, (aid >= 0 ? 1.0f : 0.45f) * t), M0_ALIGN_LEFT);
     m0_gfx_draw_utf8(g, 58.0f, c1y + 27.0f, 146.0f, sub1, 12, M0_WEIGHT_REGULAR,
                      with_alpha(th->on_surface_variant, t), M0_ALIGN_LEFT);
@@ -5714,9 +5715,9 @@ static void render_np_meta_sheet(m0_ui *ui, float raw_t) {
     m0_gfx_fill_circle(g, 36.0f, c2y + 24.0f, 2.4f, with_alpha(th->secondary_container, t));
     m0_gfx_fill_circle(g, 36.0f, c2y + 24.0f, 0.9f, with_alpha(th->primary, t));
     char sub2[64];
-    if (bcnt > 0) snprintf(sub2, sizeof(sub2), "查看这张专辑 · %d 首", bcnt);
-    else snprintf(sub2, sizeof(sub2), "%s", bid >= 0 ? "查看这张专辑" : "无专辑信息");
-    m0_gfx_draw_utf8(g, 58.0f, c2y + 6.0f, 146.0f, album[0] ? album : "未知专辑",
+    if (bcnt > 0) snprintf(sub2, sizeof(sub2), TR("查看这张专辑 · %d 首", "View album · %d"), bcnt);
+    else snprintf(sub2, sizeof(sub2), "%s", bid >= 0 ? TR("查看这张专辑", "View album") : TR("无专辑信息", "No album tag"));
+    m0_gfx_draw_utf8(g, 58.0f, c2y + 6.0f, 146.0f, album[0] ? album : TR("未知专辑", "Unknown Album"),
                      16, M0_WEIGHT_SEMIBOLD, with_alpha(th->on_surface, (bid >= 0 ? 1.0f : 0.45f) * t), M0_ALIGN_LEFT);
     m0_gfx_draw_utf8(g, 58.0f, c2y + 27.0f, 146.0f, sub2, 12, M0_WEIGHT_REGULAR,
                      with_alpha(th->on_surface_variant, t), M0_ALIGN_LEFT);
@@ -5738,7 +5739,7 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
     float sheet_a = (qs_t > 0.98f) ? 1.0f : (0.97f * qs_t);
     m0_gfx_fill_rrect(g, 0.0f, off_y, M0_W, M0_H, 0.0f, with_alpha(th->surface, sheet_a));
 
-    m0_gfx_draw_utf8(g, 10.0f, 5.0f, 118.0f, "快捷控制", 18, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 10.0f, 5.0f, 118.0f, TR("快捷控制", "Quick Panel"), 18, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_surface, qs_t), M0_ALIGN_LEFT);
     char hdr_r[32];
     snprintf(hdr_r, sizeof(hdr_r), "%02d:%02d %d%%", ui->clock_hour % 24, ui->clock_min % 60, ui->battery_pct);
@@ -5749,10 +5750,10 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
     uint32_t bt_bg = ui->bt_enabled ? th->primary_container : th->surface_high;
     uint32_t bt_fg = ui->bt_enabled ? th->on_primary_container : th->on_surface;
     uint32_t bt_sub = ui->bt_enabled ? th->primary : th->on_surface_variant;
-    const char *bt_txt = !ui->bt_enabled ? "已关闭" : (ui->bt_mode == M0_BT_RX ? "接收 Rx" : "发射 Tx");
+    const char *bt_txt = !ui->bt_enabled ? TR("已关闭", "Off") : (ui->bt_mode == M0_BT_RX ? TR("接收 Rx", "Rx Mode") : TR("发射 Tx", "Tx Mode"));
     m0_gfx_fill_rrect(g, 10.0f, 34.0f + off_y, 106.0f, 54.0f, 15.0f, with_alpha(bt_bg, qs_t));
     m0_icon_bluetooth(g, 25.0f, 50.0f + off_y, 13.0f, with_alpha(bt_sub, qs_t));
-    m0_gfx_draw_utf8(g, 38.0f, 41.0f + off_y, 70.0f, "蓝牙", 16, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 38.0f, 41.0f + off_y, 70.0f, TR("蓝牙", "BT"), 16, M0_WEIGHT_SEMIBOLD,
                      with_alpha(bt_fg, qs_t), M0_ALIGN_LEFT);
     m0_gfx_draw_utf8(g, 20.0f, 65.0f + off_y, 88.0f, bt_txt, 14, M0_WEIGHT_MEDIUM,
                      with_alpha(bt_sub, qs_t), M0_ALIGN_LEFT);
@@ -5761,9 +5762,9 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
     uint32_t g_fg = ui->high_gain ? th->on_primary_container : th->on_surface;
     uint32_t g_sub = ui->high_gain ? th->primary : th->on_surface_variant;
     m0_gfx_fill_rrect(g, 124.0f, 34.0f + off_y, 106.0f, 54.0f, 15.0f, with_alpha(g_bg, qs_t));
-    m0_gfx_draw_utf8(g, 136.0f, 41.0f + off_y, 84.0f, "增益", 16, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 136.0f, 41.0f + off_y, 84.0f, TR("增益", "Gain"), 16, M0_WEIGHT_SEMIBOLD,
                      with_alpha(g_fg, qs_t), M0_ALIGN_LEFT);
-    m0_gfx_draw_utf8(g, 136.0f, 65.0f + off_y, 84.0f, ui->high_gain ? "高增益" : "低增益", 14, M0_WEIGHT_MEDIUM,
+    m0_gfx_draw_utf8(g, 136.0f, 65.0f + off_y, 84.0f, ui->high_gain ? TR("高增益", "High Gain") : TR("低增益", "Low Gain"), 14, M0_WEIGHT_MEDIUM,
                      with_alpha(g_sub, qs_t), M0_ALIGN_LEFT);
 
     bool slp_on = (ui->sleep_timer_min > 0 && ui->sleep_remain_sec > 0.0f);
@@ -5775,10 +5776,10 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
         int rs = (int)ceilf(ui->sleep_remain_sec);
         snprintf(slp_txt, sizeof(slp_txt), "%02d:%02d", rs / 60, rs % 60);
     } else {
-        snprintf(slp_txt, sizeof(slp_txt), "已关闭");
+        snprintf(slp_txt, sizeof(slp_txt), TR("已关闭", "Off"));
     }
     m0_gfx_fill_rrect(g, 10.0f, 94.0f + off_y, 106.0f, 54.0f, 15.0f, with_alpha(s_bg, qs_t));
-    m0_gfx_draw_utf8(g, 20.0f, 101.0f + off_y, 88.0f, "睡眠定时", 16, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 20.0f, 101.0f + off_y, 88.0f, TR("睡眠定时", "Sleep"), 16, M0_WEIGHT_SEMIBOLD,
                      with_alpha(s_fg, qs_t), M0_ALIGN_LEFT);
     m0_gfx_draw_utf8(g, 20.0f, 125.0f + off_y, 88.0f, slp_txt, 14, M0_WEIGHT_MEDIUM,
                      with_alpha(s_sub, qs_t), M0_ALIGN_LEFT);
@@ -5788,11 +5789,11 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
     uint32_t as_fg = as_on ? th->on_primary_container : th->on_surface;
     uint32_t as_sub = as_on ? th->primary : th->on_surface_variant;
     char as_txt[24];
-    if (ui->auto_sleep_sec == 0) snprintf(as_txt, sizeof(as_txt), "常亮");
-    else if (ui->auto_sleep_sec < 60) snprintf(as_txt, sizeof(as_txt), "%d 秒", ui->auto_sleep_sec);
-    else snprintf(as_txt, sizeof(as_txt), "%d 分钟", ui->auto_sleep_sec / 60);
+    if (ui->auto_sleep_sec == 0) snprintf(as_txt, sizeof(as_txt), TR("常亮", "Always On"));
+    else if (ui->auto_sleep_sec < 60) snprintf(as_txt, sizeof(as_txt), TR("%d 秒", "%ds"), ui->auto_sleep_sec);
+    else snprintf(as_txt, sizeof(as_txt), TR("%d 分钟", "%d min"), ui->auto_sleep_sec / 60);
     m0_gfx_fill_rrect(g, 124.0f, 94.0f + off_y, 106.0f, 54.0f, 15.0f, with_alpha(as_bg, qs_t));
-    m0_gfx_draw_utf8(g, 136.0f, 101.0f + off_y, 88.0f, "自动熄屏", 16, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 136.0f, 101.0f + off_y, 88.0f, TR("自动熄屏", "Auto Sleep"), 16, M0_WEIGHT_SEMIBOLD,
                      with_alpha(as_fg, qs_t), M0_ALIGN_LEFT);
     m0_gfx_draw_utf8(g, 136.0f, 125.0f + off_y, 88.0f, as_txt, 14, M0_WEIGHT_MEDIUM,
                      with_alpha(as_sub, qs_t), M0_ALIGN_LEFT);
@@ -5800,7 +5801,7 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
     /* Big Brightness Slider Card (y=153..194) */
     m0_gfx_fill_rrect(g, 10.0f, 153.0f + off_y, 220.0f, 41.0f, 14.0f, with_alpha(th->surface_container, qs_t));
     m0_icon_sun(g, 25.0f, 165.0f + off_y, 12.5f, with_alpha(th->primary, qs_t));
-    m0_gfx_draw_utf8(g, 38.0f, 157.5f + off_y, 100.0f, "亮度", 14, M0_WEIGHT_MEDIUM,
+    m0_gfx_draw_utf8(g, 38.0f, 157.5f + off_y, 100.0f, TR("亮度", "Light"), 14, M0_WEIGHT_MEDIUM,
                      with_alpha(th->on_surface, qs_t), M0_ALIGN_LEFT);
     char br_buf[16];
     int br_pct = (int)(ui->brightness * 100.0f + 0.5f);
@@ -5821,12 +5822,12 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
 
     /* 2 Big Footer Buttons (106x34 px, 16px labels) */
     m0_gfx_fill_rrect(g, 10.0f, 199.0f + off_y, 106.0f, 34.0f, 14.0f, with_alpha(th->surface_high, qs_t));
-    m0_gfx_draw_utf8(g, 58.0f, 207.5f + off_y, 82.0f, "设置", 16, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 58.0f, 207.5f + off_y, 82.0f, TR("设置", "Settings"), 16, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_surface, qs_t), M0_ALIGN_CENTER);
     m0_icon_chevron_right(g, 99.0f, 216.0f + off_y, 9.5f, with_alpha(th->on_surface_variant, qs_t));
 
     m0_gfx_fill_rrect(g, 124.0f, 199.0f + off_y, 106.0f, 34.0f, 14.0f, with_alpha(th->primary_container, qs_t));
-    m0_gfx_draw_utf8(g, 177.0f, 207.5f + off_y, 92.0f, "阅读器", 16, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 177.0f, 207.5f + off_y, 92.0f, TR("阅读器", "Reader"), 16, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_primary_container, qs_t), M0_ALIGN_CENTER);
 
     m0_gfx_fill_rrect(g, 104.0f, 236.0f + off_y, 32.0f, 2.4f, 1.2f, with_alpha(th->outline_variant, qs_t));
@@ -5910,7 +5911,7 @@ static void render_lock_screen(m0_ui *ui) {
         m0_gfx_draw_utf8(g, 120.0f, 177.0f, 208.0f, m0_ui_track_title(ui, ui->active_track), 12, M0_WEIGHT_MEDIUM,
                          with_alpha(th->primary, 0.85f), M0_ALIGN_CENTER);
         m0_gfx_fill_rrect(g, 20.0f, 200.0f, 200.0f, 26.0f, 13.0f, with_alpha(th->surface_high, 0.55f));
-        m0_gfx_draw_utf8(g, 120.0f, 206.5f, 192.0f, "按 P 或点屏唤醒 · V 换表盘", 12, M0_WEIGHT_REGULAR,
+        m0_gfx_draw_utf8(g, 120.0f, 206.5f, 192.0f, TR("按 P 或点屏唤醒 · V 换表盘", "P/tap wake · V face"), 12, M0_WEIGHT_REGULAR,
                          with_alpha(th->on_surface_variant, 0.85f), M0_ALIGN_CENTER);
         return;
     }
@@ -5936,15 +5937,15 @@ static void render_lock_screen(m0_ui *ui) {
 
         char info[64];
         if (m0_ui_track_count(ui) > 0) {
-            snprintf(info, sizeof(info), "%s · %s", ui->playing ? "正在播放" : "已暂停", m0_ui_track_title(ui, ui->active_track));
+            snprintf(info, sizeof(info), "%s · %s", ui->playing ? TR("正在播放", "Playing") : TR("已暂停", "Paused"), m0_ui_track_title(ui, ui->active_track));
         } else {
-            snprintf(info, sizeof(info), "未找到音频文件");
+            snprintf(info, sizeof(info), TR("未找到音频文件", "No audio files found"));
         }
         m0_gfx_draw_utf8(g, 120.0f, 152.0f, 212.0f, info, 14, M0_WEIGHT_MEDIUM,
                          with_alpha(th->on_surface, 0.90f), M0_ALIGN_CENTER);
 
         m0_gfx_fill_rrect(g, 20.0f, 196.0f, 200.0f, 26.0f, 13.0f, with_alpha(th->surface_high, 0.58f));
-        m0_gfx_draw_utf8(g, 120.0f, 202.5f, 192.0f, "按 P 或点屏唤醒 · V 换表盘", 12, M0_WEIGHT_REGULAR,
+        m0_gfx_draw_utf8(g, 120.0f, 202.5f, 192.0f, TR("按 P 或点屏唤醒 · V 换表盘", "P/tap wake · V face"), 12, M0_WEIGHT_REGULAR,
                          with_alpha(th->on_surface_variant, 0.88f), M0_ALIGN_CENTER);
         return;
     }
@@ -5961,13 +5962,13 @@ static void render_lock_screen(m0_ui *ui) {
                      with_alpha(th->on_surface, 0.90f), M0_ALIGN_CENTER);
 
     char info[64];
-    snprintf(info, sizeof(info), "%s · %s", ui->playing ? "正在播放" : "已暂停", m0_ui_track_title(ui, ui->active_track));
+    snprintf(info, sizeof(info), "%s · %s", ui->playing ? TR("正在播放", "Playing") : TR("已暂停", "Paused"), m0_ui_track_title(ui, ui->active_track));
     m0_gfx_draw_utf8(g, 120.0f, 118.0f, 200.0f, info, 12, M0_WEIGHT_MEDIUM,
                      with_alpha(th->primary, 0.85f), M0_ALIGN_CENTER);
 
     /* Subtle pill badge reminding wheel input is locked against pocket accidents */
     m0_gfx_fill_rrect(g, 32.0f, 190.0f, 176.0f, 28.0f, 14.0f, with_alpha(th->surface_high, 0.55f));
-    m0_gfx_draw_utf8(g, 120.0f, 197.0f, 166.0f, "按 P 或点屏唤醒", 12, M0_WEIGHT_REGULAR,
+    m0_gfx_draw_utf8(g, 120.0f, 197.0f, 166.0f, TR("按 P 或点屏唤醒", "P or tap to wake"), 12, M0_WEIGHT_REGULAR,
                      with_alpha(th->on_surface_variant, 0.90f), M0_ALIGN_CENTER);
 }
 
@@ -6006,12 +6007,12 @@ static void render_onthego_sheet(m0_ui *ui) {
                              24.0f, 163.0f, 18.0f, 18.0f, 5.0f, 1.0f, false);
     m0_gfx_draw_utf8(g, 48.0f, 164.0f, 114.0f, m0_ui_track_title(ui, tid), 12, M0_WEIGHT_SEMIBOLD,
                      th->on_surface, M0_ALIGN_LEFT);
-    m0_gfx_draw_utf8(g, 216.0f, 164.5f, 56.0f, "快捷", 12, M0_WEIGHT_MEDIUM,
+    m0_gfx_draw_utf8(g, 216.0f, 164.5f, 56.0f, TR("快捷", "Quick"), 12, M0_WEIGHT_MEDIUM,
                      th->on_surface_variant, M0_ALIGN_RIGHT);
 
     /* Left action: Promote to Up Next */
     m0_gfx_fill_rrect(g, 20.0f, 187.0f, 62.0f, 35.0f, 12.0f, th->primary_container);
-    m0_gfx_draw_utf8(g, 51.0f, 197.5f, 58.0f, "下一首", 12, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 51.0f, 197.5f, 58.0f, TR("下一首", "Play Next"), 12, M0_WEIGHT_SEMIBOLD,
                      th->on_primary_container, M0_ALIGN_CENTER);
 
     /* Center action: Favorite toggle */
@@ -6019,14 +6020,14 @@ static void render_onthego_sheet(m0_ui *ui) {
     uint32_t fbg = fav ? 0xFF4E1D28u : th->surface_high;
     uint32_t ffg = fav ? 0xFFFF8A97u : th->on_surface;
     m0_gfx_fill_rrect(g, 89.0f, 187.0f, 62.0f, 35.0f, 12.0f, fbg);
-    m0_gfx_draw_utf8(g, 120.0f, 197.5f, 58.0f, fav ? "已收藏" : "收藏", 12, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 120.0f, 197.5f, 58.0f, fav ? TR("已收藏", "Saved") : TR("收藏", "Favs"), 12, M0_WEIGHT_SEMIBOLD,
                      ffg, M0_ALIGN_CENTER);
 
     /* Right action: + 歌单 (or - 移出 when already inside a custom playlist) */
     bool in_pl = (ui->filter_mode == M0_FILTER_PLAYLIST);
     m0_gfx_fill_rrect(g, 158.0f, 187.0f, 62.0f, 35.0f, 12.0f,
                       in_pl ? 0xFF4E1D28u : th->surface_high);
-    m0_gfx_draw_utf8(g, 189.0f, 197.5f, 58.0f, in_pl ? "- 移出" : "+ 歌单", 12, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 189.0f, 197.5f, 58.0f, in_pl ? TR("- 移出", "- Remove") : TR("+ 歌单", "+ List"), 12, M0_WEIGHT_SEMIBOLD,
                      in_pl ? 0xFFFF8A97u : th->primary, M0_ALIGN_CENTER);
 }
 
@@ -6042,7 +6043,7 @@ static void render_playlist_picker(m0_ui *ui) {
     m0_gfx_draw_shadow_rrect(g, 14.0f, 46.0f, 212.0f, 178.0f, 18.0f, 16.0f, 6.0f, 0.60f);
     m0_gfx_fill_rrect(g, 14.0f, 46.0f, 212.0f, 178.0f, 18.0f, with_alpha(th->surface_highest, 0.99f));
 
-    m0_gfx_draw_utf8(g, 26.0f, 54.0f, 92.0f, "加入歌单", 14, M0_WEIGHT_SEMIBOLD, th->on_surface, M0_ALIGN_LEFT);
+    m0_gfx_draw_utf8(g, 26.0f, 54.0f, 92.0f, TR("加入歌单", "Playlists"), 14, M0_WEIGHT_SEMIBOLD, th->on_surface, M0_ALIGN_LEFT);
     m0_gfx_draw_utf8(g, 214.0f, 55.5f, 108.0f, tname, 12, M0_WEIGHT_REGULAR, th->primary, M0_ALIGN_RIGHT);
 
     int plc = active_playlist_count(ui);
@@ -6057,14 +6058,14 @@ static void render_playlist_picker(m0_ui *ui) {
         m0_gfx_draw_utf8(g, 32.0f, ry + 5.0f, 118.0f, ui->playlists[slot].name, 12, M0_WEIGHT_MEDIUM,
                          has ? th->on_primary_container : th->on_surface, M0_ALIGN_LEFT);
         char cbuf[24];
-        snprintf(cbuf, sizeof(cbuf), "%s%d 首", has ? "✓ " : "", count_single_playlist_tracks(ui, slot));
+        snprintf(cbuf, sizeof(cbuf), TR("%s%d 首", "%s%d"), has ? "✓ " : "", count_single_playlist_tracks(ui, slot));
         m0_gfx_draw_utf8(g, 208.0f, ry + 5.0f, 68.0f, cbuf, 12, M0_WEIGHT_SEMIBOLD,
                          has ? th->primary : th->on_surface_variant, M0_ALIGN_RIGHT);
     }
 
     if (plc < M0_MAX_PLAYLISTS) {
         m0_gfx_fill_rrect(g, 22.0f, 192.0f, 196.0f, 26.0f, 12.0f, th->primary_container);
-        m0_gfx_draw_utf8(g, 120.0f, 198.0f, 176.0f, "+ 新建歌单并加入", 12, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 120.0f, 198.0f, 176.0f, TR("+ 新建歌单并加入", "+ New & Add"), 12, M0_WEIGHT_SEMIBOLD,
                          th->on_primary_container, M0_ALIGN_CENTER);
     }
 }
@@ -6078,8 +6079,8 @@ static void render_playlist_creator(m0_ui *ui) {
     m0_gfx_draw_shadow_rrect(g, 14.0f, 56.0f, 212.0f, 148.0f, 18.0f, 16.0f, 6.0f, 0.62f);
     m0_gfx_fill_rrect(g, 14.0f, 56.0f, 212.0f, 148.0f, 18.0f, with_alpha(th->surface_highest, 0.99f));
 
-    m0_gfx_draw_utf8(g, 26.0f, 65.0f, 120.0f, "新建歌单", 14, M0_WEIGHT_SEMIBOLD, th->on_surface, M0_ALIGN_LEFT);
-    m0_gfx_draw_utf8(g, 214.0f, 67.0f, 84.0f, "选一个名字", 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_RIGHT);
+    m0_gfx_draw_utf8(g, 26.0f, 65.0f, 120.0f, TR("新建歌单", "New Playlist"), 14, M0_WEIGHT_SEMIBOLD, th->on_surface, M0_ALIGN_LEFT);
+    m0_gfx_draw_utf8(g, 214.0f, 67.0f, 84.0f, TR("选一个名字", "Pick a name"), 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_RIGHT);
 
     for (int i = 0; i < 6; i++) {
         int col = i % 2;
@@ -6127,12 +6128,12 @@ static void render_queue_sheet(m0_ui *ui, float q_raw) {
     m0_gfx_fill_rrect(g, 106.0f, sheet_y + 5.0f, 28.0f, 3.0f, 1.5f,
                       with_alpha(th->outline_variant, q_t));
 
-    m0_gfx_draw_utf8(g, 14.0f, sheet_y + 11.5f, 84.0f, "播放队列", 13, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 14.0f, sheet_y + 11.5f, 84.0f, TR("播放队列", "Queue"), 13, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_surface, q_t), M0_ALIGN_LEFT);
 
-    static const char *mode_lbl[3] = {"列表循环", "单曲循环", "随机播放"};
+    static const char *mode_lbl[3] = {TR("列表循环", "Repeat All"), TR("单曲循环", "Repeat One"), TR("随机播放", "Shuffle")};
     char qbadge[40];
-    snprintf(qbadge, sizeof(qbadge), "%d 首 · %s", ui->queue_count, mode_lbl[(int)ui->play_mode]);
+    snprintf(qbadge, sizeof(qbadge), TR("%d 首 · %s", "%d · %s"), ui->queue_count, mode_lbl[(int)ui->play_mode]);
     m0_gfx_draw_utf8(g, 226.0f, sheet_y + 12.0f, 136.0f, qbadge, 12, M0_WEIGHT_MEDIUM,
                      with_alpha(th->primary, q_t), M0_ALIGN_RIGHT);
 
@@ -6144,7 +6145,7 @@ static void render_queue_sheet(m0_ui *ui, float q_raw) {
     uint32_t lens_bg = wheel_lens_bg_color(th);
 
     if (ui->queue_count <= 0) {
-        m0_gfx_draw_utf8(g, 120.0f, q_cy - 10.0f, 180.0f, "队列为空", 18, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 120.0f, q_cy - 10.0f, 180.0f, TR("队列为空", "Queue Empty"), 18, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface_variant, q_t), M0_ALIGN_CENTER);
         return;
     }
@@ -6214,9 +6215,9 @@ static void render_queue_sheet(m0_ui *ui, float q_raw) {
             float sub_a = smoothstepf(0.45f, 0.12f, d) * row_a;
             if (sub_a > 0.02f) {
                 char sbuf[32];
-                if (is_now) snprintf(sbuf, sizeof(sbuf), "正在播放");
-                else if (slot == 1) snprintf(sbuf, sizeof(sbuf), "下一首播放");
-                else snprintf(sbuf, sizeof(sbuf), "队列第 %d 首", slot + 1);
+                if (is_now) snprintf(sbuf, sizeof(sbuf), TR("正在播放", "Playing"));
+                else if (slot == 1) snprintf(sbuf, sizeof(sbuf), TR("下一首播放", "Up Next"));
+                else snprintf(sbuf, sizeof(sbuf), TR("队列第 %d 首", "Queue #%d"), slot + 1);
                 uint32_t sub_col = ui_blend_rgb(lens_bg, th->on_primary_container, 0.80f);
                 m0_gfx_draw_utf8(g, text_x, cy + 4.0f, max_w, sbuf, 14, M0_WEIGHT_REGULAR,
                                  with_alpha(sub_col, sub_a), M0_ALIGN_LEFT);
@@ -6225,7 +6226,7 @@ static void render_queue_sheet(m0_ui *ui, float q_raw) {
                 m0_icon_eq_bars(g, 208.0f, cy - 6.0f, ui->eq_phase, ui->playing,
                                 with_alpha(th->primary, row_a));
             } else if (slot == 1) {
-                m0_gfx_draw_utf8(g, 220.0f, cy - 8.0f, 48.0f, "下一首", 12, M0_WEIGHT_SEMIBOLD,
+                m0_gfx_draw_utf8(g, 220.0f, cy - 8.0f, 48.0f, TR("下一首", "Play Next"), 12, M0_WEIGHT_SEMIBOLD,
                                  with_alpha(th->primary, row_a), M0_ALIGN_RIGHT);
             } else {
                 m0_gfx_fill_rrect(g, 194.0f, cy - 13.0f, 26.0f, 26.0f, 10.0f,
@@ -6264,7 +6265,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
     m0_gfx_fill_rrect(g, 8.0f + off_x, 5.0f, 30.0f, 30.0f, 15.0f, with_alpha(th->surface_high, s_t));
     m0_icon_back_arrow(g, 23.0f + off_x, 20.0f, 12.0f, with_alpha(th->on_surface, s_t));
 
-    const char *hdr_titles[8] = {"系统设置", "声音与播放", "蓝牙与解码", "USB 连接模式", "曲库与偏好", "系统与时间", "滚轮快捷键", "声音与功能"};
+    const char *hdr_titles[8] = {TR("系统设置", "Settings"), TR("声音与播放", "Sound & Play"), TR("蓝牙与解码", "BT & DAC"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys"), TR("声音与功能", "Sound & Tools")};
     int pg = (int)ui->settings_page;
     if (pg < 0 || pg > 7) pg = 0;
     m0_gfx_draw_utf8(g, 46.0f + off_x, 9.0f, 146.0f, hdr_titles[pg], 18, M0_WEIGHT_SEMIBOLD,
@@ -6273,7 +6274,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
     if (pg == M0_SET_BT) {
         m0_gfx_fill_rrect(g, 180.0f + off_x, 8.0f, 50.0f, 22.0f, 11.0f,
                           with_alpha(ui->bt_scanning ? th->primary_container : th->surface_high, s_t));
-        m0_gfx_draw_utf8(g, 205.0f + off_x, 12.0f, 44.0f, ui->bt_scanning ? "扫描中" : "扫描",
+        m0_gfx_draw_utf8(g, 205.0f + off_x, 12.0f, 44.0f, ui->bt_scanning ? TR("扫描中", "Scanning") : TR("扫描", "Scan"),
                          12, M0_WEIGHT_MEDIUM,
                          with_alpha(ui->bt_scanning ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_CENTER);
     } else {
@@ -6290,18 +6291,18 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         bool arm_off = (ui->power_confirm_action == M0_POWER_POWEROFF && ui->power_confirm_timer > 0.0f);
         bool arm_rbt = (ui->power_confirm_action == M0_POWER_REBOOT_ROCKBOX && ui->power_confirm_timer > 0.0f);
         const char *root_t[4] = {
-            "声音与功能",
-            "系统与时间",
-            arm_off ? "再点确认关机" : "关机",
-            arm_rbt ? "再点确认重启" : "重启回 Rockbox"
+            TR("声音与功能", "Sound & Tools"),
+            TR("系统与时间", "System"),
+            arm_off ? TR("再点确认关机", "Tap again: Off") : TR("关机", "Power Off"),
+            arm_rbt ? TR("再点确认重启", "Tap again: Reboot") : TR("重启回 Rockbox", "Reboot Rockbox")
         };
         char clk_sub[24];
-        snprintf(clk_sub, sizeof(clk_sub), "离线时钟 · %02d:%02d", ui->clock_hour % 24, ui->clock_min % 60);
+        snprintf(clk_sub, sizeof(clk_sub), TR("离线时钟 · %02d:%02d", "Clock · %02d:%02d"), ui->clock_hour % 24, ui->clock_min % 60);
         const char *root_s[4] = {
-            "EQ / 蓝牙 / USB / 曲库",
+            TR("EQ / 蓝牙 / USB / 曲库", "EQ / BT / USB / Lib"),
             clk_sub,
-            arm_off ? "3 秒内再点一次" : "点两次安全关机",
-            arm_rbt ? "3 秒内再点一次" : "双系统默认回 Rockbox"
+            arm_off ? TR("3 秒内再点一次", "Tap again in 3s") : TR("点两次安全关机", "Tap twice: safe off"),
+            arm_rbt ? TR("3 秒内再点一次", "Tap again in 3s") : TR("双系统默认回 Rockbox", "Dual-boot to Rockbox")
         };
         float scroll_idx = ui->settings_wheel_spring.value;
         int cur = ui->settings_cursor;
@@ -6374,15 +6375,15 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         }
     } else if (pg == M0_SET_PREFS) {
         /* Unified centered perspective wheel (6 settings items, 20/18/14 px) */
-        static const char *row_t[6] = {"声音与播放", "蓝牙与解码", "USB 连接模式", "曲库与偏好", "系统与时间", "滚轮快捷键"};
+        static const char *row_t[6] = {TR("声音与播放", "Sound & Play"), TR("蓝牙与解码", "BT & DAC"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys")};
         char row_s[6][40];
         snprintf(row_s[0], sizeof(row_s[0]), "EQ %s", g_eq_preset_names[ui->eq_preset]);
         snprintf(row_s[1], sizeof(row_s[1]), "%s · %s", ui->bt_mode == M0_BT_RX ? "Rx" : "Tx", g_bt_codec_names[ui->bt_codec]);
         snprintf(row_s[2], sizeof(row_s[2]), "%s",
-                 ui->usb_mode == M0_USB_STORAGE ? "U 盘传歌" : (ui->usb_mode == M0_USB_DAC ? "USB DAC" : "数字输出"));
-        snprintf(row_s[3], sizeof(row_s[3]), "续播%s", ui->resume_playback ? "开启" : "关闭");
-        snprintf(row_s[4], sizeof(row_s[4]), "离线时钟 · %02d:%02d", ui->clock_hour % 24, ui->clock_min % 60);
-        snprintf(row_s[5], sizeof(row_s[5]), "双击：%s", g_ws_labels[(int)ui->wheel_dbl_action]);
+                 ui->usb_mode == M0_USB_STORAGE ? TR("U 盘传歌", "Storage") : (ui->usb_mode == M0_USB_DAC ? "USB DAC" : TR("数字输出", "USB Out")));
+        snprintf(row_s[3], sizeof(row_s[3]), TR("续播%s", "Resume %s"), ui->resume_playback ? TR("开启", "On") : TR("关闭", "Off"));
+        snprintf(row_s[4], sizeof(row_s[4]), TR("离线时钟 · %02d:%02d", "Clock · %02d:%02d"), ui->clock_hour % 24, ui->clock_min % 60);
+        snprintf(row_s[5], sizeof(row_s[5]), TR("双击：%s", "2x: %s"), g_ws_labels[(int)ui->wheel_dbl_action]);
 
         float scroll_idx = ui->settings_prefs_spring.value;
         uint32_t lens_bg = wheel_lens_bg_color(th);
@@ -6443,7 +6444,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
             bool act = (ui->eq_preset == p);
             m0_gfx_fill_rrect(g, cx, 36.0f, 35.0f, 24.0f, 11.0f,
                               with_alpha(act ? th->primary_container : th->surface_container, s_t));
-            m0_gfx_draw_utf8(g, cx + 17.5f, 41.0f, 35.0f, p == 5 ? "自定" : g_eq_preset_names[p],
+            m0_gfx_draw_utf8(g, cx + 17.5f, 41.0f, 35.0f, p == 5 ? TR("自定", "Cust") : g_eq_preset_names[p],
                              12, act ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
                              with_alpha(act ? th->on_primary_container : th->on_surface_variant, s_t),
                              M0_ALIGN_CENTER);
@@ -6471,7 +6472,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         /* DAC Digital Filter pill (34px tall, 14px text) */
         m0_gfx_fill_rrect(g, 10.0f + off_x, 126.0f, 220.0f, 34.0f, 13.0f,
                           with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 135.0f, 80.0f, "滤波", 14, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 135.0f, 80.0f, TR("滤波", "Filter"), 14, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
         m0_gfx_draw_utf8(g, 220.0f + off_x, 135.0f, 150.0f, g_dac_filters[ui->dac_filter != 0 ? 1 : 0], 14, M0_WEIGHT_MEDIUM,
                          with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
@@ -6479,7 +6480,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         /* L/R Channel Balance slider (34px tall, 14px text) */
         m0_gfx_fill_rrect(g, 10.0f + off_x, 164.0f, 220.0f, 34.0f, 13.0f,
                           with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 173.0f, 64.0f, "平衡", 14, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 173.0f, 64.0f, TR("平衡", "Bal"), 14, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
         m0_gfx_fill_rrect(g, 82.0f + off_x, 178.0f, 112.0f, 6.0f, 3.0f,
                           with_alpha(th->surface_highest, s_t));
@@ -6497,7 +6498,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         /* Gapless toggle (34px tall, 14px text) */
         m0_gfx_fill_rrect(g, 10.0f + off_x, 202.0f, 220.0f, 34.0f, 13.0f,
                           with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 211.0f, 140.0f, "无缝播放", 14, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 211.0f, 140.0f, TR("无缝播放", "Gapless"), 14, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
         m0_gfx_fill_rrect(g, 178.0f + off_x, 208.0f, 42.0f, 22.0f, 11.0f,
                           with_alpha(ui->gapless ? th->primary : th->surface_highest, s_t));
@@ -6511,11 +6512,11 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         float tx_x = (ui->bt_mode == M0_BT_TX) ? 13.0f : 121.0f;
         m0_gfx_fill_rrect(g, tx_x + off_x, 41.0f, 106.0f, 24.0f, 11.0f,
                           with_alpha(th->primary_container, s_t));
-        m0_gfx_draw_utf8(g, 66.0f + off_x, 45.0f, 100.0f, "发射 Tx", 14,
+        m0_gfx_draw_utf8(g, 66.0f + off_x, 45.0f, 100.0f, TR("发射 Tx", "Tx Mode"), 14,
                          ui->bt_mode == M0_BT_TX ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
                          with_alpha(ui->bt_mode == M0_BT_TX ? th->on_primary_container : th->on_surface_variant, s_t),
                          M0_ALIGN_CENTER);
-        m0_gfx_draw_utf8(g, 174.0f + off_x, 45.0f, 100.0f, "接收 Rx", 14,
+        m0_gfx_draw_utf8(g, 174.0f + off_x, 45.0f, 100.0f, TR("接收 Rx", "Rx Mode"), 14,
                          ui->bt_mode == M0_BT_RX ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
                          with_alpha(ui->bt_mode == M0_BT_RX ? th->on_primary_container : th->on_surface_variant, s_t),
                          M0_ALIGN_CENTER);
@@ -6541,12 +6542,12 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                               with_alpha(conn ? th->primary : th->on_surface_variant, s_t));
             m0_gfx_draw_utf8(g, 38.0f + off_x, ry + 11.0f, 128.0f, g_bt_devices[d], 14, M0_WEIGHT_MEDIUM,
                              with_alpha(conn ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_LEFT);
-            m0_gfx_draw_utf8(g, 220.0f + off_x, ry + 12.0f, 58.0f, conn ? "已连" : "连接", 12,
+            m0_gfx_draw_utf8(g, 220.0f + off_x, ry + 12.0f, 58.0f, conn ? TR("已连", "On") : TR("连接", "Link"), 12,
                              M0_WEIGHT_SEMIBOLD, with_alpha(conn ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_RIGHT);
         }
     } else if (pg == M0_SET_USB) {
-        static const char *ut[3] = {"U 盘传歌模式", "USB DAC 声卡", "USB 数字输出"};
-        static const char *us[3] = {"连电脑直接拷音乐歌词", "做电脑/手机外置解码", "纯数字转盘输出"};
+        static const char *ut[3] = {TR("U 盘传歌模式", "USB Storage"), TR("USB DAC 声卡", "USB DAC"), TR("USB 数字输出", "USB Audio Out")};
+        static const char *us[3] = {TR("连电脑直接拷音乐歌词", "Copy music & LRC"), TR("做电脑/手机外置解码", "External PC DAC"), TR("纯数字转盘输出", "Digital transport")};
         for (int u = 0; u < 3; u++) {
             float ry = 42.0f + (float)u * 64.0f;
             bool sel = ((int)ui->usb_mode == u);
@@ -6565,10 +6566,10 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         }
     } else if (pg == M0_SET_LIBRARY) {
         char lib_sub[48];
-        snprintf(lib_sub, sizeof(lib_sub), "当前共 %d 首曲目", m0_ui_track_count(ui));
+        snprintf(lib_sub, sizeof(lib_sub), TR("当前共 %d 首曲目", "%d tracks total"), m0_ui_track_count(ui));
         m0_gfx_fill_rrect(g, 10.0f + off_x, 42.0f, 220.0f, 60.0f, 16.0f,
                           with_alpha(th->primary_container, s_t));
-        m0_gfx_draw_utf8(g, 22.0f + off_x, 51.0f, 188.0f, ui->lib_scanning ? "正在扫描 TF 卡..." : "扫描 TF 卡曲库",
+        m0_gfx_draw_utf8(g, 22.0f + off_x, 51.0f, 188.0f, ui->lib_scanning ? TR("正在扫描 TF 卡...", "Scanning TF...") : TR("扫描 TF 卡曲库", "Rescan TF Card"),
                          18, M0_WEIGHT_SEMIBOLD, with_alpha(th->on_primary_container, s_t), M0_ALIGN_LEFT);
         m0_gfx_draw_utf8(g, 22.0f + off_x, 76.0f, 188.0f, lib_sub,
                          13, M0_WEIGHT_REGULAR, with_alpha(th->on_primary_container, 0.85f * s_t), M0_ALIGN_LEFT);
@@ -6580,19 +6581,19 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
 
         m0_gfx_fill_rrect(g, 10.0f + off_x, 110.0f, 220.0f, 56.0f, 16.0f,
                           with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 22.0f + off_x, 119.0f, 148.0f, "断点续播", 18, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 22.0f + off_x, 119.0f, 148.0f, TR("断点续播", "Resume"), 18, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
-        m0_gfx_draw_utf8(g, 22.0f + off_x, 142.0f, 148.0f, "记住上次歌曲和进度", 12, M0_WEIGHT_REGULAR,
+        m0_gfx_draw_utf8(g, 22.0f + off_x, 142.0f, 148.0f, TR("记住上次歌曲和进度", "Keep song & pos"), 12, M0_WEIGHT_REGULAR,
                          with_alpha(th->on_surface_variant, s_t), M0_ALIGN_LEFT);
         m0_gfx_fill_rrect(g, 174.0f + off_x, 127.0f, 44.0f, 22.0f, 11.0f,
                           with_alpha(ui->resume_playback ? th->primary : th->surface_highest, s_t));
         m0_gfx_fill_circle(g, (ui->resume_playback ? 206.0f : 186.0f) + off_x, 138.0f, 8.0f,
                            with_alpha(ui->resume_playback ? th->on_primary : th->on_surface_variant, s_t));
 
-        static const char *bv[3] = {"记住上次", "固定 30%", "固定 50%"};
+        static const char *bv[3] = {TR("记住上次", "Last"), TR("固定 30%", "30%"), TR("固定 50%", "50%")};
         m0_gfx_fill_rrect(g, 10.0f + off_x, 174.0f, 220.0f, 56.0f, 16.0f,
                           with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 22.0f + off_x, 192.0f, 124.0f, "开机音量", 18, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 22.0f + off_x, 192.0f, 124.0f, TR("开机音量", "Boot Vol"), 18, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
         m0_gfx_draw_utf8(g, 218.0f + off_x, 194.0f, 88.0f, bv[ui->boot_vol_mode], 14, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
@@ -6617,7 +6618,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
 
         /* 3-pill Clock Face selector (32px tall, 14px text) */
         m0_gfx_fill_rrect(g, 10.0f + off_x, 96.0f, 220.0f, 32.0f, 14.0f, with_alpha(th->surface_container, s_t));
-        static const char *cf_lbl[3] = {"数字", "指针", "色晕"};
+        static const char *cf_lbl[3] = {TR("数字", "Digital"), TR("指针", "Analog"), TR("色晕", "Glow")};
         for (int c = 0; c < 3; c++) {
             float cx = 13.0f + (float)c * 72.0f + off_x;
             bool act = (ui->clock_face == c);
@@ -6632,12 +6633,12 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
 
         /* Factory reset pill (42px tall, 16px text) */
         m0_gfx_fill_rrect(g, 10.0f + off_x, 136.0f, 220.0f, 42.0f, 14.0f, with_alpha(th->surface_high, s_t));
-        m0_gfx_draw_utf8(g, 120.0f + off_x, 148.0f, 200.0f, "恢复默认偏好", 16, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 120.0f + off_x, 148.0f, 200.0f, TR("恢复默认偏好", "Reset Prefs"), 16, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_CENTER);
 
         /* Firmware / hardware info card */
         char ram_info[64];
-        snprintf(ram_info, sizeof(ram_info), "核心内存 %.2f MB / 64 MB", (double)sizeof(m0_ui) / (1024.0 * 1024.0));
+        snprintf(ram_info, sizeof(ram_info), TR("核心内存 %.2f MB / 64 MB", "RAM %.2f MB / 64 MB"), (double)sizeof(m0_ui) / (1024.0 * 1024.0));
         m0_gfx_fill_rrect(g, 10.0f + off_x, 184.0f, 220.0f, 48.0f, 14.0f, with_alpha(th->surface_low, s_t));
         m0_gfx_draw_utf8(g, 20.0f + off_x, 191.0f, 200.0f, "Shanling M0 Pro · ES9219C", 13, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
@@ -6645,7 +6646,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                          with_alpha(th->primary, s_t), M0_ALIGN_LEFT);
     } else if (pg == M0_SET_WHEEL) {
         /* Double-click wheel shortcut selector (16px label, 38px tall pills, 14px text) */
-        m0_gfx_draw_utf8(g, 12.0f + off_x, 42.0f, 120.0f, "双击旋钮", 16, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 12.0f + off_x, 42.0f, 120.0f, TR("双击旋钮", "Double-click"), 16, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
         m0_gfx_draw_utf8(g, 228.0f + off_x, 44.0f, 108.0f, g_ws_full_names[(int)ui->wheel_dbl_action],
                          13, M0_WEIGHT_MEDIUM, with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
@@ -6663,7 +6664,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         }
 
         /* Triple-click wheel shortcut selector */
-        m0_gfx_draw_utf8(g, 12.0f + off_x, 116.0f, 120.0f, "三击旋钮", 16, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 12.0f + off_x, 116.0f, 120.0f, TR("三击旋钮", "Triple-click"), 16, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
         m0_gfx_draw_utf8(g, 228.0f + off_x, 118.0f, 108.0f, g_ws_full_names[(int)ui->wheel_tpl_action],
                          13, M0_WEIGHT_MEDIUM, with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
@@ -6682,7 +6683,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
 
         /* Concise blind-operation note card */
         m0_gfx_fill_rrect(g, 10.0f + off_x, 188.0f, 220.0f, 44.0f, 14.0f, with_alpha(th->surface_low, s_t));
-        m0_gfx_draw_utf8(g, 120.0f + off_x, 202.0f, 204.0f, "熄屏口袋盲操同样生效", 14, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 120.0f + off_x, 202.0f, 204.0f, TR("熄屏口袋盲操同样生效", "Works while locked"), 14, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->primary, s_t), M0_ALIGN_CENTER);
     }
 }
@@ -6698,13 +6699,13 @@ static void render_reader(m0_ui *ui) {
         m0_gfx_clear(g, th->surface);
         m0_gfx_fill_rrect(g, 8.0f, 6.0f, 30.0f, 30.0f, 15.0f, th->surface_high);
         m0_icon_back_arrow(g, 23.0f, 21.0f, 12.0f, th->on_surface);
-        m0_gfx_draw_utf8(g, 46.0f, 10.0f, 146.0f, "口袋阅读器", 18, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 46.0f, 10.0f, 146.0f, TR("口袋阅读器", "TXT Reader"), 18, M0_WEIGHT_SEMIBOLD,
                          th->on_surface, M0_ALIGN_LEFT);
         m0_icon_battery_ring(g, 220.0f, 21.0f, 5.8f, 2.0f, ui->battery_pct, ui->charging,
                              th->on_surface, bat_track, 0xFFFF6B57u, 0xFF7EE787u);
-        m0_gfx_draw_utf8(g, 120.0f, 106.0f, 212.0f, "暂无电子书", 20, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 120.0f, 106.0f, 212.0f, TR("暂无电子书", "No Books"), 20, M0_WEIGHT_SEMIBOLD,
                          th->on_surface, M0_ALIGN_CENTER);
-        m0_gfx_draw_utf8(g, 120.0f, 136.0f, 216.0f, "把 TXT 放入 TF 卡 /Books", 14, M0_WEIGHT_REGULAR,
+        m0_gfx_draw_utf8(g, 120.0f, 136.0f, 216.0f, TR("把 TXT 放入 TF 卡 /Books", "Put .txt in /Books"), 14, M0_WEIGHT_REGULAR,
                          th->on_surface_variant, M0_ALIGN_CENTER);
         return;
     }
@@ -6713,7 +6714,7 @@ static void render_reader(m0_ui *ui) {
         m0_gfx_clear(g, th->surface);
         m0_gfx_fill_rrect(g, 10.0f, 6.0f, 24.0f, 24.0f, 12.0f, th->surface_high);
         m0_icon_back_arrow(g, 22.0f, 18.0f, 10.5f, th->on_surface);
-        m0_gfx_draw_utf8(g, 40.0f, 10.5f, 120.0f, "口袋阅读器", 13, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 40.0f, 10.5f, 120.0f, TR("口袋阅读器", "TXT Reader"), 13, M0_WEIGHT_SEMIBOLD,
                          th->on_surface, M0_ALIGN_LEFT);
         if (bc > 2) {
             char spg[16];
@@ -6747,8 +6748,8 @@ static void render_reader(m0_ui *ui) {
             m0_gfx_draw_utf8(g, 216.0f, cy + 11.0f, 64.0f, reader_book_tag(ui, i), 12, M0_WEIGHT_MEDIUM,
                              sub, M0_ALIGN_RIGHT);
             char pbuf[32];
-            if (tot > 0) snprintf(pbuf, sizeof(pbuf), "第 %d / %d 页 · %d%%", cur + 1, tot, pct);
-            else snprintf(pbuf, sizeof(pbuf), "点击打开阅读");
+            if (tot > 0) snprintf(pbuf, sizeof(pbuf), TR("第 %d / %d 页 · %d%%", "p.%d/%d · %d%%"), cur + 1, tot, pct);
+            else snprintf(pbuf, sizeof(pbuf), TR("点击打开阅读", "Tap to read"));
             m0_gfx_draw_utf8(g, 24.0f, cy + 30.5f, 178.0f, pbuf, 12, M0_WEIGHT_REGULAR,
                              sub, M0_ALIGN_LEFT);
             m0_gfx_fill_rrect(g, 24.0f, cy + 51.0f, 192.0f, 4.5f, 2.25f,
@@ -6763,10 +6764,10 @@ static void render_reader(m0_ui *ui) {
         m0_icon_eq_bars(g, 22.0f, 208.0f, ui->eq_phase, ui->playing,
                         ui->playing ? th->primary : th->on_surface_variant);
         char np_line[64];
-        snprintf(np_line, sizeof(np_line), "%s · %s", ui->playing ? "后台播放" : "已暂停", m0_ui_track_title(ui, ui->active_track));
+        snprintf(np_line, sizeof(np_line), "%s · %s", ui->playing ? TR("后台播放", "BG Audio") : TR("已暂停", "Paused"), m0_ui_track_title(ui, ui->active_track));
         m0_gfx_draw_utf8(g, 38.0f, 207.0f, 124.0f, np_line, 12, M0_WEIGHT_MEDIUM,
                          th->on_surface_variant, M0_ALIGN_LEFT);
-        m0_gfx_draw_utf8(g, 216.0f, 207.0f, 60.0f, "B 退出", 12, M0_WEIGHT_REGULAR,
+        m0_gfx_draw_utf8(g, 216.0f, 207.0f, 60.0f, TR("B 退出", "B Exit"), 12, M0_WEIGHT_REGULAR,
                          th->outline_variant, M0_ALIGN_RIGHT);
         return;
     }
@@ -6791,8 +6792,8 @@ static void render_reader(m0_ui *ui) {
         m0_gfx_fill_rrect(g, 10.0f, 6.0f, 24.0f, 24.0f, 12.0f, with_alpha(lens_bg, 0.72f));
         m0_icon_back_arrow(g, 22.0f, 18.0f, 10.5f, txt_col);
         char ccnt[24];
-        if (ui->reader_chap_tab == 1) snprintf(ccnt, sizeof(ccnt), "%d 签", ui->reader_bm_count[b]);
-        else snprintf(ccnt, sizeof(ccnt), "%d 章", ui->reader_chap_count);
+        if (ui->reader_chap_tab == 1) snprintf(ccnt, sizeof(ccnt), TR("%d 签", "%d BM"), ui->reader_bm_count[b]);
+        else snprintf(ccnt, sizeof(ccnt), TR("%d 章", "%d Ch"), ui->reader_chap_count);
         m0_gfx_draw_utf8(g, 40.0f, 10.5f, 118.0f, reader_book_title(ui, b), 12, M0_WEIGHT_MEDIUM,
                          txt_col, M0_ALIGN_LEFT);
         m0_gfx_draw_utf8(g, 204.0f, 10.5f, 52.0f, ccnt, 12, M0_WEIGHT_MEDIUM, acc_col, M0_ALIGN_RIGHT);
@@ -6803,15 +6804,15 @@ static void render_reader(m0_ui *ui) {
         m0_gfx_fill_rrect(g, 58.0f, 31.0f, 124.0f, 21.0f, 10.5f, with_alpha(lens_bg, 0.56f));
         float tab_x = (ui->reader_chap_tab == 1) ? 120.0f : 60.0f;
         m0_gfx_fill_rrect(g, tab_x, 33.0f, 60.0f, 17.0f, 8.5f, acc_col);
-        m0_gfx_draw_utf8(g, 90.0f, 35.0f, 54.0f, "章节", 12, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 90.0f, 35.0f, 54.0f, TR("章节", "Chapters"), 12, M0_WEIGHT_SEMIBOLD,
                          (ui->reader_chap_tab == 0) ? bg_col : txt_col, M0_ALIGN_CENTER);
-        m0_gfx_draw_utf8(g, 150.0f, 35.0f, 54.0f, "书签", 12, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 150.0f, 35.0f, 54.0f, TR("书签", "Marks"), 12, M0_WEIGHT_SEMIBOLD,
                          (ui->reader_chap_tab == 1) ? bg_col : txt_col, M0_ALIGN_CENTER);
 
         if (ui->reader_chap_tab == 1 && ui->reader_bm_count[b] <= 0) {
-            m0_gfx_draw_utf8(g, 120.0f, WHEEL_LENS_CY - 12.0f, 180.0f, "暂无书签",
+            m0_gfx_draw_utf8(g, 120.0f, WHEEL_LENS_CY - 12.0f, 180.0f, TR("暂无书签", "No Bookmarks"),
                              14, M0_WEIGHT_SEMIBOLD, txt_col, M0_ALIGN_CENTER);
-            m0_gfx_draw_utf8(g, 120.0f, WHEEL_LENS_CY + 12.0f, 210.0f, "阅读中点屏幕菜单添加",
+            m0_gfx_draw_utf8(g, 120.0f, WHEEL_LENS_CY + 12.0f, 210.0f, TR("阅读中点屏幕菜单添加", "Add from menu"),
                              12, M0_WEIGHT_REGULAR, mut_col, M0_ALIGN_CENTER);
             return;
         }
@@ -6847,7 +6848,7 @@ static void render_reader(m0_ui *ui) {
             bool is_cur;
             if (ui->reader_chap_tab == 1) {
                 row_pg = ui->reader_bm_page[b][i];
-                snprintf(bm_label, sizeof(bm_label), "书签 %d · 第 %d 页", i + 1, row_pg + 1);
+                snprintf(bm_label, sizeof(bm_label), TR("书签 %d · 第 %d 页", "BM %d · p.%d"), i + 1, row_pg + 1);
                 row_title = bm_label;
                 is_cur = (row_pg == ui->reader_book_page[b]);
             } else {
@@ -6863,8 +6864,8 @@ static void render_reader(m0_ui *ui) {
                 float sub_a = smoothstepf(0.45f, 0.12f, d) * row_a;
                 if (sub_a > 0.02f) {
                     char sbuf[40];
-                    snprintf(sbuf, sizeof(sbuf), "第 %d 页%s",
-                             row_pg + 1, is_cur ? " · 当前阅读" : " · 点击跳转");
+                    snprintf(sbuf, sizeof(sbuf), TR("第 %d 页%s", "Page %d%s"),
+                             row_pg + 1, is_cur ? TR(" · 当前阅读", " · Reading") : TR(" · 点击跳转", " · Jump"));
                     m0_gfx_draw_utf8(g, tx, cy + 4.5f, 180.0f, sbuf, 12, M0_WEIGHT_REGULAR,
                                      with_alpha(lens_sub, sub_a), M0_ALIGN_LEFT);
                 }
@@ -6919,7 +6920,7 @@ static void render_reader(m0_ui *ui) {
     m0_gfx_draw_utf8(g, 12.0f, 4.5f, 44.0f, clk, 12, M0_WEIGHT_MEDIUM, mut_col, M0_ALIGN_LEFT);
     int cur_ch = reader_current_chapter(ui);
     char hdr_ch[64];
-    if (cur_ch >= 0) snprintf(hdr_ch, sizeof(hdr_ch), "第%d章 · %s", cur_ch + 1, reader_book_title(ui, b));
+    if (cur_ch >= 0) snprintf(hdr_ch, sizeof(hdr_ch), TR("第%d章 · %s", "Ch %d · %s"), cur_ch + 1, reader_book_title(ui, b));
     else snprintf(hdr_ch, sizeof(hdr_ch), "%s", reader_book_title(ui, b));
     m0_gfx_draw_utf8(g, 122.0f, 4.5f, 130.0f, hdr_ch, 12, M0_WEIGHT_MEDIUM,
                      mut_col, M0_ALIGN_CENTER);
@@ -6966,8 +6967,8 @@ static void render_reader(m0_ui *ui) {
         m0_gfx_draw_shadow_rrect(g, 10.0f, 114.0f, 220.0f, 120.0f, 18.0f, 14.0f, 6.0f, 0.58f);
         m0_gfx_fill_rrect(g, 10.0f, 114.0f, 220.0f, 120.0f, 18.0f, with_alpha(th->surface_highest, 0.98f));
 
-        static const char *flbl[3] = {"小", "中", "大"};
-        m0_gfx_draw_utf8(g, 20.0f, 126.0f, 36.0f, "字号", 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
+        static const char *flbl[3] = {TR("小", "S"), TR("中", "M"), TR("大", "L")};
+        m0_gfx_draw_utf8(g, 20.0f, 126.0f, 36.0f, TR("字号", "Size"), 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
         for (int i = 0; i < 3; i++) {
             float bx = 58.0f + (float)i * 54.0f;
             bool act = (ui->reader_font_size == i);
@@ -6978,8 +6979,8 @@ static void render_reader(m0_ui *ui) {
                              act ? th->on_primary_container : th->on_surface_variant, M0_ALIGN_CENTER);
         }
 
-        static const char *tlbl[3] = {"纯黑", "暖灰", "封面"};
-        m0_gfx_draw_utf8(g, 20.0f, 154.0f, 36.0f, "底色", 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
+        static const char *tlbl[3] = {TR("纯黑", "OLED"), TR("暖灰", "Warm"), TR("封面", "Art")};
+        m0_gfx_draw_utf8(g, 20.0f, 154.0f, 36.0f, TR("底色", "Bg"), 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
         for (int i = 0; i < 3; i++) {
             float bx = 58.0f + (float)i * 54.0f;
             bool act = (ui->reader_theme == i);
@@ -6993,7 +6994,7 @@ static void render_reader(m0_ui *ui) {
         /* Row 3: inline volume adjuster without leaving the book */
         char vbuf[16];
         snprintf(vbuf, sizeof(vbuf), "%d%%", ui->volume);
-        m0_gfx_draw_utf8(g, 20.0f, 182.0f, 36.0f, "音量", 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
+        m0_gfx_draw_utf8(g, 20.0f, 182.0f, 36.0f, TR("音量", "Vol"), 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
         m0_gfx_fill_rrect(g, 58.0f, 177.0f, 46.0f, 23.0f, 10.0f, th->surface_high);
         m0_gfx_draw_utf8(g, 81.0f, 182.0f, 42.0f, "−", 12, M0_WEIGHT_SEMIBOLD, th->on_surface, M0_ALIGN_CENTER);
         m0_gfx_draw_utf8(g, 139.0f, 182.0f, 64.0f, vbuf, 12, M0_WEIGHT_SEMIBOLD, th->primary, M0_ALIGN_CENTER);
@@ -7002,16 +7003,16 @@ static void render_reader(m0_ui *ui) {
 
         /* Row 4: 3 compact non-overlapping pills */
         m0_gfx_fill_rrect(g, 16.0f, 206.0f, 60.0f, 22.0f, 10.0f, th->surface_low);
-        m0_gfx_draw_utf8(g, 46.0f, 210.5f, 56.0f, "书架", 12, M0_WEIGHT_MEDIUM,
+        m0_gfx_draw_utf8(g, 46.0f, 210.5f, 56.0f, TR("书架", "Shelf"), 12, M0_WEIGHT_MEDIUM,
                          th->on_surface_variant, M0_ALIGN_CENTER);
 
         m0_gfx_fill_rrect(g, 82.0f, 206.0f, 66.0f, 22.0f, 10.0f,
                           has_bm ? th->primary : th->surface_high);
-        m0_gfx_draw_utf8(g, 115.0f, 210.5f, 62.0f, has_bm ? "已书签" : "+ 书签", 12, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 115.0f, 210.5f, 62.0f, has_bm ? TR("已书签", "Marked") : TR("+ 书签", "+ Mark"), 12, M0_WEIGHT_SEMIBOLD,
                          has_bm ? th->on_primary : th->on_surface, M0_ALIGN_CENTER);
 
         m0_gfx_fill_rrect(g, 154.0f, 206.0f, 70.0f, 22.0f, 10.0f, th->primary_container);
-        m0_gfx_draw_utf8(g, 189.0f, 210.5f, 66.0f, "目录", 12, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 189.0f, 210.5f, 66.0f, TR("目录", "Folder"), 12, M0_WEIGHT_SEMIBOLD,
                          th->on_primary_container, M0_ALIGN_CENTER);
     }
 }
@@ -8631,7 +8632,7 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
             strcmp(m0_ui_track_title(ui, 0), "晴天") != 0 ||
             strcmp(m0_ui_track_artist(ui, 0), "周杰伦") != 0 ||
             strcmp(m0_ui_track_title(ui, 1), "夜曲") != 0 ||
-            strcmp(m0_ui_track_artist(ui, 1), "TF 卡本地") != 0 ||
+            strcmp(m0_ui_track_artist(ui, 1), TR("TF 卡本地", "Local TF")) != 0 ||
             strcmp(m0_ui_track_path(ui, 2), "/mnt/mmc/Albums/林雾 - 海边.wav") != 0) {
             fprintf(stderr, "[Round 18 QA] FAIL real TF override loaded=%d vcnt=%d t0=%s a0=%s\n",
                     loaded, vcnt, m0_ui_track_title(ui, 0), m0_ui_track_artist(ui, 0));
