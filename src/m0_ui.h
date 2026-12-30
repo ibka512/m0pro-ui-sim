@@ -76,7 +76,8 @@ typedef enum {
     M0_SET_LIBRARY = 4,
     M0_SET_SYSTEM  = 5,
     M0_SET_WHEEL   = 6,
-    M0_SET_PREFS   = 7
+    M0_SET_ADVANCED= 7,
+    M0_SET_PREFS   = 8
 } m0_settings_page;
 
 typedef enum {
@@ -327,6 +328,16 @@ typedef struct {
     int clock_hour;       /* 0..23 */
     int clock_min;        /* 0..59 */
     int clock_face;       /* 0=Digital, 1=Analog (Nano 6), 2=Ambient Glow */
+    bool clock_dirty;     /* user adjusted clock -> sync date & hwclock -w */
+    int replaygain_mode;  /* 0=Off, 1=Track, 2=Album ({mcl-replaygain\%d}) */
+    int dsd_mode;         /* 0=D2P, 1=DoP, 2=Native ({mcl-dsdmode\%d}) */
+    bool jack_auto_pause; /* pause playback on headphone eject (EV_SW) */
+    bool sleep_poweroff;  /* false=pause+lock, true=poweroff on sleep timer */
+    bool sleep_poweroff_req;
+    bool synclink_on;     /* Eddict Synclink toggle (libbtctl pending struct check) */
+    bool ota_available;   /* /mnt/mmc/update.bin detected */
+    bool ota_confirm_arm; /* two-tap guard for TF update reboot */
+    bool ota_update_req;
 
     /* Wheel button double/triple-click shortcuts (Round 10, stock M0 Pro feature) */
     m0_wheel_shortcut wheel_dbl_action; /* default: PLAY_PAUSE */

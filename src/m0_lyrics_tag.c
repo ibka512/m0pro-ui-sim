@@ -1381,3 +1381,72 @@ int m0_tag_read_duration_sec(const char *audio_path) {
     }
     return 0;
 }
+
+static void cue_copy_quoted_or_rest(const char *s, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '"') {
+        s++;
+        size_t i = 0;
+        while (*s && *s != '"' && i + 1 < cap) dst[i++] = *s++;
+        dst[i] = '\0';
+    } else {
+        size_t n = strlen(s);
+        while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
+        if (n >= cap) n = cap - 1;
+        memcpy(dst, s, n);
+        dst[n] = '\0';
+    }
+}
+
+int m0_cue_parse_text(const char *utf8_cue, m0_cue_sheet *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!utf8_cue || !utf8_cue[0]) return 0;
+
+    int cur_idx = -1;
+    const char *p = utf8_cue;
+    while (*p) {
+        const char *eol = p;
+        while (*eol && *eol != '\n' && *eol != '\r') eol++;
+        char line[256];
+        size_t len = (size_t)(eol - p);
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        const char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+
+        if (strncmp(s, "FILE ", 5) == 0) {
+            cue_copy_quoted_or_rest(s + 5, out->file, sizeof(out->file));
+        } else if (strncmp(s, "TRACK ", 6) == 0) {
+            if (out->count < M0_CUE_MAX_TRACKS) {
+                cur_idx = out->count++;
+                out->tracks[cur_idx].track_num = atoi(s + 6);
+                out->tracks[cur_idx].start_sec = 0.0f;
+                out->tracks[cur_idx].end_sec = 0.0f;
+            } else {
+                cur_idx = -1;
+            }
+        } else if (strncmp(s, "TITLE ", 6) == 0) {
+            if (cur_idx >= 0) cue_copy_quoted_or_rest(s + 6, out->tracks[cur_idx].title, sizeof(out->tracks[cur_idx].title));
+            else cue_copy_quoted_or_rest(s + 6, out->album, sizeof(out->album));
+        } else if (strncmp(s, "PERFORMER ", 10) == 0) {
+            if (cur_idx >= 0) cue_copy_quoted_or_rest(s + 10, out->tracks[cur_idx].performer, sizeof(out->tracks[cur_idx].performer));
+            else cue_copy_quoted_or_rest(s + 10, out->performer, sizeof(out->performer));
+        } else if (strncmp(s, "INDEX 01 ", 9) == 0 && cur_idx >= 0) {
+            int mm = 0, ss = 0, ff = 0;
+            if (sscanf(s + 9, "%d:%d:%d", &mm, &ss, &ff) >= 2) {
+                float sec = (float)mm * 60.0f + (float)ss + (float)ff / 75.0f;
+                out->tracks[cur_idx].start_sec = sec;
+                if (cur_idx > 0 && out->tracks[cur_idx - 1].end_sec <= 0.0f) {
+                    out->tracks[cur_idx - 1].end_sec = sec;
+                }
+            }
+        }
+        p = (*eol == '\0') ? eol : (eol + 1);
+        while (*p == '\r' || *p == '\n') p++;
+    }
+    return out->count;
+}

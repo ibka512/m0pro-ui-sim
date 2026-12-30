@@ -461,6 +461,62 @@ static bool hci_fmt_outputway(char *out, size_t cap, bool bt_bluealsa) {
     int n = snprintf(out, cap, "{mcl-setoutputway\\%d}", bt_bluealsa ? 1 : 0);
     return n > 0 && (size_t)n < cap;
 }
+static bool hci_fmt_replaygain(char *out, size_t cap, int mode_0_2) {
+    if (mode_0_2 < 0) mode_0_2 = 0;
+    if (mode_0_2 > 2) mode_0_2 = 2;
+    int n = snprintf(out, cap, "{mcl-replaygain\\%d}", mode_0_2);
+    return n > 0 && (size_t)n < cap;
+}
+static bool hci_fmt_dsdmode(char *out, size_t cap, int mode_0_2) {
+    if (mode_0_2 < 0) mode_0_2 = 0;
+    if (mode_0_2 > 2) mode_0_2 = 2;
+    int n = snprintf(out, cap, "{mcl-dsdmode\\%d}", mode_0_2);
+    return n > 0 && (size_t)n < cap;
+}
+static bool rtc_format_set_cmd(char *out, size_t cap, int year, int mon, int day, int hour, int min) {
+    if (!out || cap < 32 || year < 2000 || year > 2099 || mon < 1 || mon > 12 ||
+        day < 1 || day > 31 || hour < 0 || hour > 23 || min < 0 || min > 59) {
+        return false;
+    }
+    int n = snprintf(out, cap, "date -s \"%04d-%02d-%02d %02d:%02d:00\" && hwclock -w",
+                     year, mon, day, hour, min);
+    return n > 0 && (size_t)n < cap;
+}
+static bool usb_format_switch_cmd(m0_usb_mode mode, const char *blkdev, char *out, size_t cap) {
+    if (!out || cap < 64) return false;
+    const char *dev = (blkdev && blkdev[0]) ? blkdev : "/dev/mmcblk0p1";
+    int n = 0;
+    if (mode == M0_USB_STORAGE) {
+        n = snprintf(out, cap,
+                     "killall -9 usbdacbtplay >/dev/null 2>&1; "
+                     "rmmod g_audio.ko usbdwc2.ko >/dev/null 2>&1; "
+                     "insmod /usr/data/modules/dwc2.ko >/dev/null 2>&1; "
+                     "insmod /usr/data/modules/g_mass_storage.ko file=%s removable=1",
+                     dev);
+    } else if (mode == M0_USB_DAC) {
+        n = snprintf(out, cap,
+                     "rmmod g_mass_storage.ko usbdwc2.ko >/dev/null 2>&1; "
+                     "insmod /usr/data/modules/dwc2.ko >/dev/null 2>&1; "
+                     "insmod /usr/data/modules/g_audio.ko >/dev/null 2>&1; "
+                     "usbdacbtplay /proc/usbdac-fifo 44100 >/dev/null 2>&1 &");
+    } else {
+        n = snprintf(out, cap,
+                     "killall -9 usbdacbtplay >/dev/null 2>&1; "
+                     "rmmod g_mass_storage.ko g_audio.ko dwc2.ko >/dev/null 2>&1; "
+                     "insmod /usr/data/modules/usbdwc2.ko >/dev/null 2>&1");
+    }
+    return n > 0 && (size_t)n < cap;
+}
+static int m0_tf_scan_music_multi(const char *const *roots, int nroots, m0_tf_library *lib) {
+    lib->count = 0;
+    for (int i = 0; i < nroots; i++) {
+        if (roots[i] && roots[i][0]) scan_dir_rec(roots[i], 0, lib);
+    }
+    if (lib->count > 1) {
+        qsort(lib->paths, (size_t)lib->count, sizeof(lib->paths[0]), cmp_tf_path);
+    }
+    return lib->count;
+}
 /* Map UI 5-band EQ (60/230/910/3.6k/14k Hz, -6..+6 dB) to stock hciplayer 10 octave bands
  * (31.25/62.5/125/250/500/1k/2k/4k/8k/16k Hz, verified @ 0x36a450).
  * Mode: 0 = bypass/close eq (bit-perfect), 1 = <=48kHz only, 2 = force on all sample rates. */
@@ -1681,6 +1737,155 @@ static void hw_dac_set_gain(int dac_fd, bool high_gain, int vol_0_100, int balan
 #endif
 }
 
+static void hw_dac_set_output_mode(int dac_fd, bool balanced, int vol_0_100,
+                                   bool high_gain, int filter_idx, int balance_m6_p6) {
+#if defined(__linux__) && !defined(M0_PLATFORM_DRYRUN)
+    if (dac_fd < 0) return;
+    /* Safety sequence from vmlinux disassembly: mute -> switch SE(1)/BAL(2) -> reapply -> unmute. */
+    unsigned int mute = 1u;
+    (void)ioctl(dac_fd, M0_DAC_IOCTL_SET_MUTE, &mute);
+    unsigned int mode = balanced ? 2u : 1u;
+    int rc = ioctl(dac_fd, M0_DAC_IOCTL_OUTPUT_MODE, &mode);
+    fprintf(stdout, "[DAC] output_mode=%u (%s) rc=%d errno=%d\n",
+            mode, balanced ? "BAL-4.4" : "SE-3.5", rc, rc == 0 ? 0 : errno);
+    hw_dac_set_filter(dac_fd, filter_idx);
+    hw_dac_set_gain(dac_fd, high_gain, vol_0_100, balance_m6_p6);
+#else
+    (void)dac_fd; (void)balanced; (void)vol_0_100;
+    (void)high_gain; (void)filter_idx; (void)balance_m6_p6;
+#endif
+}
+
+/* ---- Virtual CUE Sub-Track Span Table (lives outside m0_ui -> +0 B core RAM!) ---- */
+typedef struct {
+    uint16_t start_sec;
+    uint16_t end_sec;   /* 0 = through end of real file */
+    uint8_t  is_cue;    /* 1 = expanded from a .cue sheet */
+} m0_cue_span;
+
+static m0_cue_span g_cue_spans[M0_TF_MAX_TRACKS];
+static int g_cue_span_count = 0;
+
+static uint16_t meta_intern_group_linear(char names[M0_REAL_MAX_GROUPS][64], int *count, const char *val) {
+    if (!val || !val[0]) return 0xFFFFu;
+    for (int i = 0; i < *count; i++) {
+        if (strcmp(names[i], val) == 0) return (uint16_t)i;
+    }
+    if (*count >= M0_REAL_MAX_GROUPS) return 0xFFFFu;
+    int idx = (*count)++;
+    snprintf(names[idx], 64, "%s", val);
+    return (uint16_t)idx;
+}
+
+static bool cue_find_sidecar(const char *audio_path, char *out_cue, size_t cap) {
+    if (!audio_path || !out_cue || cap < 8) return false;
+    const char *dot = strrchr(audio_path, '.');
+    const char *slash = strrchr(audio_path, '/');
+    size_t stem_len = (dot && (!slash || dot > slash)) ? (size_t)(dot - audio_path) : strlen(audio_path);
+    if (stem_len + 5 >= cap) return false;
+    static const char *const exts[2] = {".cue", ".CUE"};
+    for (int e = 0; e < 2; e++) {
+        memcpy(out_cue, audio_path, stem_len);
+        memcpy(out_cue + stem_len, exts[e], 5);
+        struct stat st;
+        if (stat(out_cue, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 65536) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cue_span_lookup(const m0_cue_span *spans, int count, int track_idx,
+                            uint16_t *out_start, uint16_t *out_end) {
+    if (!spans || track_idx < 0 || track_idx >= count || !spans[track_idx].is_cue) return false;
+    if (out_start) *out_start = spans[track_idx].start_sec;
+    if (out_end) *out_end = spans[track_idx].end_sec;
+    return true;
+}
+
+static bool cue_is_same_file_switch(const m0_ui *ui, const m0_tf_library *lib,
+                                    const m0_cue_span *spans, int span_cnt,
+                                    int from_idx, int to_idx, uint16_t *out_seek_sec) {
+    uint16_t fs = 0, fe = 0, ts = 0, te = 0;
+    if (!cue_span_lookup(spans, span_cnt, from_idx, &fs, &fe)) return false;
+    if (!cue_span_lookup(spans, span_cnt, to_idx, &ts, &te)) return false;
+    const char *fp = m0_ui_track_path(ui, from_idx);
+    const char *tp = m0_ui_track_path(ui, to_idx);
+    if ((!fp || !tp) && lib && lib->count > 0) {
+        if (!fp && from_idx >= 0 && from_idx < lib->count) fp = lib->paths[from_idx];
+        if (!tp && to_idx >= 0 && to_idx < lib->count) tp = lib->paths[to_idx];
+    }
+    if (!fp || !tp || strcmp(fp, tp) != 0) return false;
+    if (out_seek_sec) *out_seek_sec = ts;
+    return true;
+}
+
+static int m0_cue_expand_sorted(m0_tf_library *lib, m0_tf_meta_store *st, m0_cue_span *spans) {
+    if (!lib || !st || !spans) return 0;
+    int orig_tc = st->cat.track_count;
+    memset(spans, 0, sizeof(m0_cue_span) * M0_TF_MAX_TRACKS);
+    char *cue_buf = (char *)malloc(16384);
+    m0_cue_sheet *cs = (m0_cue_sheet *)malloc(sizeof(m0_cue_sheet));
+    if (!cue_buf || !cs) {
+        free(cue_buf);
+        free(cs);
+        return orig_tc;
+    }
+
+    int expanded_files = 0;
+    for (int i = 0; i < orig_tc; i++) {
+        uint16_t orig_lib_idx = st->path_index[i];
+        if (orig_lib_idx >= (uint16_t)lib->count) continue;
+        const char *apath = lib->paths[orig_lib_idx];
+        char cue_path[M0_TF_PATH_CAP];
+        if (!cue_find_sidecar(apath, cue_path, sizeof(cue_path))) continue;
+
+        FILE *fp = fopen(cue_path, "rb");
+        if (!fp) continue;
+        size_t got = fread(cue_buf, 1, 16383, fp);
+        fclose(fp);
+        cue_buf[got] = '\0';
+        int nsub = m0_cue_parse_text(cue_buf, cs);
+        if (nsub <= 0) continue;
+
+        expanded_files++;
+        uint16_t alb_idx = cs->album[0]
+                               ? meta_intern_group_linear(st->album_names, &st->cat.album_count, cs->album)
+                               : st->cat.track_album[i];
+        for (int t = 0; t < nsub; t++) {
+            const m0_cue_track *ct = &cs->tracks[t];
+            const char *perf = ct->performer[0] ? ct->performer : cs->performer;
+            uint16_t art_idx = (perf && perf[0])
+                                   ? meta_intern_group_linear(st->artist_names, &st->cat.artist_count, perf)
+                                   : st->cat.track_artist[i];
+            int dst_i = i;
+            if (t > 0) {
+                if (lib->count >= M0_TF_MAX_TRACKS || st->cat.track_count >= M0_REAL_MAX_TRACKS) break;
+                int new_lib_idx = lib->count++;
+                snprintf(lib->paths[new_lib_idx], M0_TF_PATH_CAP, "%s", apath);
+                dst_i = st->cat.track_count++;
+                st->path_index[dst_i] = (uint16_t)new_lib_idx;
+            }
+            if (ct->title[0]) snprintf(st->titles[dst_i], sizeof(st->titles[dst_i]), "%s", ct->title);
+            st->cat.track_artist[dst_i] = art_idx;
+            st->cat.track_album[dst_i] = alb_idx;
+            spans[dst_i].is_cue = 1;
+            spans[dst_i].start_sec = (ct->start_sec >= 0.0f && ct->start_sec < 65535.0f)
+                                         ? (uint16_t)(ct->start_sec + 0.5f) : 0u;
+            spans[dst_i].end_sec = (ct->end_sec > ct->start_sec && ct->end_sec < 65535.0f)
+                                       ? (uint16_t)(ct->end_sec + 0.5f) : 0u;
+        }
+    }
+    free(cue_buf);
+    free(cs);
+    if (expanded_files > 0) {
+        meta_finalize_catalog(st);
+        fprintf(stdout, "[CUE] Expanded %d .cue sheet(s): %d -> %d virtual tracks\n",
+                expanded_files, orig_tc, st->cat.track_count);
+    }
+    return st->cat.track_count;
+}
+
 static void hci_sync_gapless(hci_ipc_server *srv, const m0_ui *ui, const m0_tf_library *lib,
                              hci_sync_state *st, char *cmd, size_t cmd_cap) {
     int cnt = m0_ui_track_count(ui);
@@ -1698,6 +1903,12 @@ static void hci_sync_gapless(hci_ipc_server *srv, const m0_ui *ui, const m0_tf_l
             return;
         }
     }
+    uint16_t dummy_seek = 0;
+    if (cue_is_same_file_switch(ui, lib, g_cue_spans, g_cue_span_count, ui->active_track, next_idx, &dummy_seek)) {
+        /* Same backing FLAC/APE: skip gapless reload and seek directly on boundary! */
+        if (hci_fmt_close_gapless(cmd, cmd_cap)) (void)hci_ipc_send_cmd(srv, cmd, true);
+        return;
+    }
     const char *npath = m0_ui_track_path(ui, next_idx);
     if (!npath && lib && lib->count > 0) npath = lib->paths[next_idx % lib->count];
     if (npath && npath[0] && hci_fmt_set_gapless(cmd, cmd_cap, npath)) {
@@ -1708,7 +1919,7 @@ static void hci_sync_gapless(hci_ipc_server *srv, const m0_ui *ui, const m0_tf_l
 
 static void hci_sync_tick(hci_ipc_server *srv,
                           int dac_fd,
-                          const m0_ui *ui,
+                          m0_ui *ui,
                           const m0_tf_library *lib,
                           m0_alsa_mixer *mx,
                           hci_sync_state *st,
@@ -1794,8 +2005,53 @@ static void hci_sync_tick(hci_ipc_server *srv,
      *   - Therefore: first track sends set-songurl directly; every switch MUST send
      *     mcl-stop FIRST, wait for player-stopstatus\exit (or 350ms safety timeout),
      *     THEN send set-songurl + mcl-play. */
+    /* Auto-advance virtual CUE sub-track when reaching its end_sec inside the backing file */
+    {
+        uint16_t cs0 = 0, ce0 = 0;
+        if (cue_span_lookup(g_cue_spans, g_cue_span_count, ui->active_track, &cs0, &ce0) && ce0 > cs0) {
+            int sub_dur = (int)(ce0 - cs0);
+            if (ui->real_duration_sec != sub_dur) ui->real_duration_sec = sub_dur;
+            if (ui->playing && ui->track_pos_sec >= (float)sub_dur - 0.1f) {
+                int cnt = m0_ui_track_count(ui);
+                if (cnt > 0) {
+                    if (ui->play_mode == M0_PLAY_REPEAT_ONE) {
+                        ui->track_pos_sec = 0.0f;
+                        if (hci_fmt_seek(cmd, sizeof(cmd), (int)cs0)) (void)hci_ipc_send_cmd(srv, cmd, true);
+                    } else if (ui->active_track + 1 < cnt) {
+                        ui->active_track++;
+                        ui->track_pos_sec = 0.0f;
+                        ui->dirty = true;
+                    } else if (ui->play_mode == M0_PLAY_REPEAT_ALL) {
+                        ui->active_track = 0;
+                        ui->track_pos_sec = 0.0f;
+                        ui->dirty = true;
+                    } else {
+                        ui->playing = false;
+                        ui->dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
     if (!st->waiting_stop_ack && ui->active_track != st->last_track) {
-        if (st->last_track < 0) {
+        uint16_t cue_seek = 0;
+        if (st->last_track >= 0 &&
+            cue_is_same_file_switch(ui, lib, g_cue_spans, g_cue_span_count,
+                                    st->last_track, ui->active_track, &cue_seek)) {
+            /* 0ms same-file CUE track switch: seek directly without stopping hciplayer! */
+            st->last_track = ui->active_track;
+            st->last_pos = 0.0f;
+            ui->track_pos_sec = 0.0f;
+            st->last_playing = ui->playing;
+            if (hci_fmt_seek(cmd, sizeof(cmd), (int)cue_seek)) {
+                (void)hci_ipc_send_cmd(srv, cmd, true);
+            }
+            if (ui->playing && hci_fmt_play(cmd, sizeof(cmd))) {
+                (void)hci_ipc_send_cmd(srv, cmd, true);
+            }
+            fprintf(stdout, "[CUE] 0ms seek switch -> track=%d @ %us\n", ui->active_track, cue_seek);
+        } else if (st->last_track < 0) {
             st->last_track = ui->active_track;
             st->last_pos = ui->track_pos_sec;
             st->last_playing = ui->playing;
@@ -1806,10 +2062,13 @@ static void hci_sync_tick(hci_ipc_server *srv,
                 tpath = lib->paths[idx];
             }
             if (tpath && tpath[0] && ui->playing) {
+                uint16_t s0 = 0, e0 = 0;
+                int base_seek = cue_span_lookup(g_cue_spans, g_cue_span_count, ui->active_track, &s0, &e0) ? (int)s0 : 0;
                 if (hci_fmt_set_songurl(cmd, sizeof(cmd), tpath)) {
                     (void)hci_ipc_send_cmd(srv, cmd, true);
                 }
-                if (ui->track_pos_sec > 2.0f && hci_fmt_seek(cmd, sizeof(cmd), (int)ui->track_pos_sec)) {
+                int abs_seek = base_seek + (int)ui->track_pos_sec;
+                if (abs_seek > 0 && hci_fmt_seek(cmd, sizeof(cmd), abs_seek)) {
                     (void)hci_ipc_send_cmd(srv, cmd, true);
                 }
                 if (hci_fmt_play(cmd, sizeof(cmd))) {
@@ -1910,7 +2169,9 @@ static void hci_sync_tick(hci_ipc_server *srv,
     if (!st->waiting_stop_ack) {
         float expected_pos = st->last_pos + (ui->playing ? dt : 0.0f);
         if (fabsf(ui->track_pos_sec - expected_pos) > 2.0f) {
-            if (hci_fmt_seek(cmd, sizeof(cmd), (int)ui->track_pos_sec)) {
+            uint16_t s0 = 0, e0 = 0;
+            int base_seek = cue_span_lookup(g_cue_spans, g_cue_span_count, ui->active_track, &s0, &e0) ? (int)s0 : 0;
+            if (hci_fmt_seek(cmd, sizeof(cmd), base_seek + (int)ui->track_pos_sec)) {
                 (void)hci_ipc_send_cmd(srv, cmd, true);
             }
         }
@@ -2101,7 +2362,9 @@ static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_sta
                 fclose(fp);
             }
         }
-        snprintf(cmd, sizeof(cmd), "printf 'connect %s\\nquit\\n' | bluetoothctl >/dev/null 2>&1 &", mac);
+        snprintf(cmd, sizeof(cmd),
+                 "printf 'pair %s\\ntrust %s\\nconnect %s\\nquit\\n' | bluetoothctl >/dev/null 2>&1 &",
+                 mac, mac, mac);
         (void)system(cmd);
         if (srv && srv->client_fd >= 0) {
             if (hci_fmt_softvolflag(cmd, sizeof(cmd), true)) (void)hci_ipc_send_cmd(srv, cmd, true);
@@ -2115,7 +2378,9 @@ static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_sta
             if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
             if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
         }
-        snprintf(cmd, sizeof(cmd), "printf 'connect %s\\nquit\\n' | bluetoothctl >/dev/null 2>&1 &", mac);
+        snprintf(cmd, sizeof(cmd),
+                 "printf 'pair %s\\ntrust %s\\nconnect %s\\nquit\\n' | bluetoothctl >/dev/null 2>&1 &",
+                 mac, mac, mac);
         (void)system(cmd);
         if (!bt->rx_running) {
             (void)system("usbdacbtplay plug:bluealsa 44100 >/dev/null 2>&1 &");
@@ -2968,6 +3233,13 @@ static void hw_poll_inputs(linux_hw *hw, m0_ui *ui, float dt) {
                     m0_input_event in = {M0_IN_WHEEL, 0, 0, step, M0_KEY_NONE};
                     m0_ui_handle_input(ui, &in, dt);
                 }
+            } else if (ev.type == EV_SW && ev.code == SW_HEADPHONE_INSERT) {
+                /* Headphone jack eject auto-pause (EV_SW SW_HEADPHONE_INSERT value==0 -> unplugged) */
+                if (ev.value == 0 && ui->jack_auto_pause && ui->playing) {
+                    fprintf(stdout, "[JACK] headphone ejected -> auto-pause\n");
+                    m0_input_event in = {M0_IN_KEY, 0, 0, 0, M0_KEY_SPACE};
+                    m0_ui_handle_input(ui, &in, dt);
+                }
             } else if (ev.type == EV_KEY) {
                 uint64_t ev_ms = (uint64_t)ev.time.tv_sec * 1000ULL + (uint64_t)(ev.time.tv_usec / 1000L);
                 if (log_ev) {
@@ -3277,6 +3549,133 @@ static bool test_async_decode_cb(void *ctx, const char *path, uint32_t *out, int
     int total = dst_size * dst_size;
     for (int i = 0; i < total; i++) out[i] = col;
     return true;
+}
+
+static bool test_cue_expand_library(m0_font_provider font) {
+    char tdir[] = "/tmp/m0pro-cue-selftest";
+    (void)mkdir(tdir, 0700);
+    char fpath[256], cpath[256];
+    snprintf(fpath, sizeof(fpath), "%s/album.flac", tdir);
+    snprintf(cpath, sizeof(cpath), "%s/album.cue", tdir);
+    FILE *fa = fopen(fpath, "wb");
+    if (!fa) { rmdir(tdir); return false; }
+    (void)fwrite("fLaC", 1, 4, fa);
+    fclose(fa);
+    FILE *fc = fopen(cpath, "wb");
+    if (!fc) { remove(fpath); rmdir(tdir); return false; }
+    const char *cue =
+        "PERFORMER \"Cue Band\"\n"
+        "TITLE \"Night Live\"\n"
+        "FILE \"album.flac\" WAVE\n"
+        "  TRACK 01 AUDIO\n"
+        "    TITLE \"Track One\"\n"
+        "    INDEX 01 00:00:00\n"
+        "  TRACK 02 AUDIO\n"
+        "    TITLE \"Track Two\"\n"
+        "    INDEX 01 02:00:00\n"
+        "  TRACK 03 AUDIO\n"
+        "    TITLE \"Track Three\"\n"
+        "    INDEX 01 04:15:00\n";
+    (void)fwrite(cue, 1, strlen(cue), fc);
+    fclose(fc);
+
+    m0_tf_library *clib = (m0_tf_library *)calloc(1, sizeof(m0_tf_library));
+    m0_tf_meta_store *cst = (m0_tf_meta_store *)calloc(1, sizeof(m0_tf_meta_store));
+    bool ok = false;
+    if (clib && cst) {
+        int raw_n = m0_tf_scan_music(tdir, clib);
+        m0_meta_scan_library(clib, cst, NULL, NULL);
+        int exp_n = m0_cue_expand_sorted(clib, cst, g_cue_spans);
+        g_cue_span_count = exp_n;
+        const char *ptrs[3] = {
+            clib->paths[cst->path_index[0]],
+            clib->paths[cst->path_index[1]],
+            clib->paths[cst->path_index[2]]
+        };
+        m0_ui_init(&g_ui, font);
+        m0_ui_load_real_tracks(&g_ui, ptrs, exp_n);
+        m0_ui_set_real_catalog(&g_ui, &cst->cat);
+        uint16_t seek_sec = 0;
+        bool same_seek = cue_is_same_file_switch(&g_ui, clib, g_cue_spans, g_cue_span_count, 0, 1, &seek_sec);
+        uint16_t cue_ai = cst->cat.track_artist[0];
+        uint16_t cue_ali = cst->cat.track_album[0];
+        ok = (raw_n == 1) && (exp_n == 3) &&
+             (strcmp(ptrs[0], fpath) == 0 && strcmp(ptrs[1], fpath) == 0 && strcmp(ptrs[2], fpath) == 0) &&
+             (strcmp(cst->titles[0], "Track One") == 0 &&
+              strcmp(cst->titles[1], "Track Two") == 0 &&
+              strcmp(cst->titles[2], "Track Three") == 0) &&
+             (g_cue_spans[0].start_sec == 0 && g_cue_spans[0].end_sec == 120 &&
+              g_cue_spans[1].start_sec == 120 && g_cue_spans[1].end_sec == 255 &&
+              g_cue_spans[2].start_sec == 255 && g_cue_spans[2].end_sec == 0) &&
+             (cue_ai < (uint16_t)cst->cat.artist_count && cue_ali < (uint16_t)cst->cat.album_count &&
+              strcmp(cst->artist_names[cue_ai], "Cue Band") == 0 &&
+              strcmp(cst->album_names[cue_ali], "Night Live") == 0 &&
+              cst->cat.artist_track_cnt[cue_ai] == 3 && cst->cat.album_track_cnt[cue_ali] == 3) &&
+             same_seek && (seek_sec == 120);
+        m0_ui_set_real_catalog(&g_ui, NULL);
+        g_cue_span_count = 0;
+    }
+    free(clib);
+    free(cst);
+    remove(cpath);
+    remove(fpath);
+    rmdir(tdir);
+    return ok;
+}
+
+static bool test_fix31_stock_features(m0_font_provider font) {
+    char buf[384];
+    bool ok =
+        hci_fmt_replaygain(buf, sizeof(buf), 1) && strcmp(buf, "{mcl-replaygain\\1}") == 0 &&
+        hci_fmt_dsdmode(buf, sizeof(buf), 2) && strcmp(buf, "{mcl-dsdmode\\2}") == 0 &&
+        rtc_format_set_cmd(buf, sizeof(buf), 2026, 12, 30, 19, 55) &&
+        strcmp(buf, "date -s \"2026-12-30 19:55:00\" && hwclock -w") == 0 &&
+        !rtc_format_set_cmd(buf, sizeof(buf), 2026, 13, 1, 0, 0) &&
+        usb_format_switch_cmd(M0_USB_STORAGE, "/dev/mmcblk0p1", buf, sizeof(buf)) &&
+        strstr(buf, "g_mass_storage.ko") != NULL &&
+        usb_format_switch_cmd(M0_USB_DAC, NULL, buf, sizeof(buf)) &&
+        strstr(buf, "g_audio.ko") != NULL && strstr(buf, "usbdacbtplay /proc/usbdac-fifo 44100") != NULL &&
+        usb_format_switch_cmd(M0_USB_OUT, NULL, buf, sizeof(buf)) &&
+        strstr(buf, "usbdwc2.ko") != NULL;
+
+    if (ok) {
+        const char *cue =
+            "PERFORMER \"Test Artist\"\n"
+            "TITLE \"Live Album\"\n"
+            "FILE \"concert.flac\" WAVE\n"
+            "  TRACK 01 AUDIO\n"
+            "    TITLE \"Intro\"\n"
+            "    INDEX 01 00:00:00\n"
+            "  TRACK 02 AUDIO\n"
+            "    TITLE \"Main Song\"\n"
+            "    INDEX 01 02:30:00\n";
+        m0_cue_sheet cs;
+        int n = m0_cue_parse_text(cue, &cs);
+        ok = (n == 2) &&
+             strcmp(cs.file, "concert.flac") == 0 &&
+             strcmp(cs.tracks[0].title, "Intro") == 0 &&
+             cs.tracks[0].end_sec > 149.0f && cs.tracks[0].end_sec < 151.0f &&
+             cs.tracks[1].start_sec > 149.0f && cs.tracks[1].start_sec < 151.0f;
+    }
+
+    if (ok) {
+        m0_ui_init(&g_ui, font);
+        g_ui.sleep_poweroff = true;
+        g_ui.sleep_timer_min = 15;
+        g_ui.sleep_remain_sec = 0.05f;
+        m0_ui_update(&g_ui, 0.1f);
+        ok = g_ui.sleep_poweroff_req && g_ui.screen_locked && !g_ui.playing;
+    }
+    if (ok) {
+        m0_tf_library *ml = (m0_tf_library *)calloc(1, sizeof(m0_tf_library));
+        if (!ml) ok = false;
+        else {
+            const char *roots[2] = {"/nonexistent_mmc", "/nonexistent_usb"};
+            ok = (m0_tf_scan_music_multi(roots, 2, ml) == 0);
+            free(ml);
+        }
+    }
+    return ok;
 }
 
 static bool test_async_cover_state_machine(m0_font_provider font) {
@@ -4378,25 +4777,29 @@ static int run_self_test(const char *font_path) {
     bool bt_hw_ok = test_bt_hw_wiring(font);
     /* Verify async background pthread cover decoder state machine */
     bool async_cover_ok = test_async_cover_state_machine(font);
+    /* Verify Fix 31 remaining stock features (CUE/RG/DSD/RTC/USB/Jack/SleepOff/OTA/BAL) */
+    bool fix31_ok = test_fix31_stock_features(font);
+    /* Verify Fix 32 CUE whole-image expansion to virtual tracks + 0ms same-file seek */
+    bool cue_expand_ok = test_cue_expand_library(font);
 
     /* Verify UI core memory strictly < 1.50 MB */
     bool mem_ok = (m0_ui_core_memory_bytes() < (size_t)(1.50 * 1024.0 * 1024.0));
 
     if (scan_cnt != 3 || !sort_ok || !cache_ok || !fmt_ok || !audio_hw_ok || !gapless_ipc_ok || !boot_pol_ok ||
         !m3u_ok || !gbk_reader_ok || !pwr_dedupe_ok || !tag_cat_ok || !rotary_ok || !no_demo_ok || !state_fav_ok ||
-        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !mem_ok) {
-        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d mem=%d)\n",
+        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !mem_ok) {
+        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d mem=%d)\n",
                 scan_cnt, (int)sort_ok, (int)cache_ok, (int)fmt_ok, (int)audio_hw_ok,
                 (int)gapless_ipc_ok, (int)boot_pol_ok, (int)m3u_ok, (int)gbk_reader_ok,
                 (int)pwr_dedupe_ok, (int)tag_cat_ok,
                 (int)rotary_ok, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
                 (int)no_demo_ok, (int)state_fav_ok, (int)folder_create_ok, (int)no_cutoff_ok,
-                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)mem_ok);
+                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)mem_ok);
         m0_platform_ft_font_shutdown();
         return 1;
     }
 
-    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | mem=%.2fMB\n",
+    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | mem=%.2fMB\n",
            nonzero_total, px565, scan_cnt, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
            (double)m0_ui_core_memory_bytes() / (1024.0 * 1024.0));
 
@@ -4484,6 +4887,13 @@ int main(int argc, char **argv) {
         draw_boot_splash(&hw, &g_ui, "正在扫卡...", "首次建立曲库索引");
         tf_cnt = m0_tf_scan_music(M0_TF_MUSIC_ROOT, &tf_lib);
         bool saved = m0_tf_save_cache(lib_cache_path, M0_TF_MUSIC_ROOT, &tf_lib);
+        {
+            const char *otg_roots[2] = {M0_TF_MUSIC_ROOT, "/mnt/usb"};
+            struct stat ust;
+            if (stat("/mnt/usb", &ust) == 0 && S_ISDIR(ust.st_mode)) {
+                tf_cnt = m0_tf_scan_music_multi(otg_roots, 2, &tf_lib);
+            }
+        }
         fprintf(stdout, "[TF] Cache MISS: scanned %d tracks from %s in %llums (saved=%d %s)\n",
                 tf_cnt, M0_TF_MUSIC_ROOT, (unsigned long long)(monotonic_ms() - scan_t0),
                 (int)saved, lib_cache_path);
@@ -4505,6 +4915,8 @@ int main(int argc, char **argv) {
                     meta_store.cat.track_count, meta_store.cat.artist_count, meta_store.cat.album_count,
                     (unsigned long long)(monotonic_ms() - mt0), (int)msaved);
         }
+        tf_cnt = m0_cue_expand_sorted(&tf_lib, &meta_store, g_cue_spans);
+        g_cue_span_count = tf_cnt;
         for (int i = 0; i < tf_cnt; i++) ptrs[i] = tf_lib.paths[meta_store.path_index[i]];
         int loaded = m0_ui_load_real_tracks(&g_ui, ptrs, tf_cnt);
         m0_ui_set_real_catalog(&g_ui, &meta_store.cat);
@@ -4553,6 +4965,17 @@ int main(int argc, char **argv) {
     bt_st.last_mode = (int)g_ui.bt_mode;
     bt_st.last_codec = (int)g_ui.bt_codec;
     bt_st.last_paired_idx = -1;
+    int last_usb_mode = (int)g_ui.usb_mode;
+    bool last_balanced = g_ui.output_balanced;
+    int last_rg = g_ui.replaygain_mode;
+    int last_dsd = g_ui.dsd_mode;
+    bool last_synclink = g_ui.synclink_on;
+    uint64_t last_clk_ms = 0;
+    {
+        struct stat ost;
+        g_ui.ota_available = (stat(M0_TF_MUSIC_ROOT "/update.bin", &ost) == 0);
+        (void)system("hwclock -s >/dev/null 2>&1 || true");
+    }
     int last_bl = -1;
     uint64_t last_ms = monotonic_ms();
     uint64_t last_bat_ms = 0;
@@ -4611,6 +5034,72 @@ int main(int argc, char **argv) {
 
         hci_sync_tick(&ipc, hw.dac_fd, &g_ui, &tf_lib, &alsa_mx, &sync_st, now_ms, dt);
         bt_sync_tick(&ipc, &g_ui, &sync_st, &bt_st);
+        if (g_ui.output_balanced != last_balanced) {
+            last_balanced = g_ui.output_balanced;
+            hw_dac_set_output_mode(hw.dac_fd, last_balanced, g_ui.volume,
+                                   g_ui.high_gain, g_ui.dac_filter, g_ui.lr_balance);
+        }
+        if (g_ui.replaygain_mode != last_rg) {
+            last_rg = g_ui.replaygain_mode;
+            char fcmd[48];
+            if (ipc.client_fd >= 0 && hci_fmt_replaygain(fcmd, sizeof(fcmd), last_rg)) {
+                (void)hci_ipc_send_cmd(&ipc, fcmd, true);
+            }
+            fprintf(stdout, "[AUDIO] replaygain=%d\n", last_rg);
+        }
+        if (g_ui.dsd_mode != last_dsd) {
+            last_dsd = g_ui.dsd_mode;
+            char fcmd[48];
+            if (ipc.client_fd >= 0 && hci_fmt_dsdmode(fcmd, sizeof(fcmd), last_dsd)) {
+                (void)hci_ipc_send_cmd(&ipc, fcmd, true);
+            }
+            fprintf(stdout, "[AUDIO] dsdmode=%d\n", last_dsd);
+        }
+        if ((int)g_ui.usb_mode != last_usb_mode) {
+            last_usb_mode = (int)g_ui.usb_mode;
+            char ucmd[320];
+            if (usb_format_switch_cmd(g_ui.usb_mode, "/dev/mmcblk0p1", ucmd, sizeof(ucmd))) {
+                fprintf(stdout, "[USB] switching mode=%d\n", last_usb_mode);
+                (void)system(ucmd);
+            }
+        }
+        if (g_ui.synclink_on != last_synclink) {
+            last_synclink = g_ui.synclink_on;
+            fprintf(stdout, "[BT] synclink=%d (pending libbtctl.so SetSynclink struct check)\n", (int)last_synclink);
+        }
+        if (g_ui.clock_dirty) {
+            g_ui.clock_dirty = false;
+            time_t nowt = time(NULL);
+            struct tm *lt = localtime(&nowt);
+            char ccmd[96];
+            int yr = lt ? (lt->tm_year + 1900) : 2026;
+            int mo = lt ? (lt->tm_mon + 1) : 12;
+            int dy = lt ? lt->tm_mday : 30;
+            if (rtc_format_set_cmd(ccmd, sizeof(ccmd), yr, mo, dy, g_ui.clock_hour, g_ui.clock_min)) {
+                fprintf(stdout, "[RTC] %s\n", ccmd);
+                (void)system(ccmd);
+            }
+        } else if (now_ms - last_clk_ms >= 30000ULL) {
+            last_clk_ms = now_ms;
+            time_t nowt = time(NULL);
+            struct tm *lt = localtime(&nowt);
+            if (lt && (lt->tm_hour != g_ui.clock_hour || lt->tm_min != g_ui.clock_min)) {
+                g_ui.clock_hour = lt->tm_hour;
+                g_ui.clock_min = lt->tm_min;
+                g_ui.dirty = true;
+            }
+        }
+        if (g_ui.sleep_poweroff_req) {
+            g_ui.sleep_poweroff_req = false;
+            platform_power_action_cb(&power_ctx, M0_POWER_POWEROFF);
+        }
+        if (g_ui.ota_update_req) {
+            g_ui.ota_update_req = false;
+            fprintf(stdout, "[OTA] update.bin confirmed: saving state & rebooting safely (remove m0pro-ui.marker or use stock UI to apply update.bin)\n");
+            (void)m0_ui_save_state(&g_ui, state_path);
+            (void)system("sync && reboot");
+            g_running = 0;
+        }
         apply_backlight(&g_ui, &last_bl);
         if (now_ms - last_bat_ms >= 5000ULL) {
             last_bat_ms = now_ms;
@@ -4661,6 +5150,7 @@ int main(int argc, char **argv) {
     (void)hci_sync_tick;
     (void)alsa_mixer_init;
     (void)poll_battery_status;
+    (void)hw_dac_set_output_mode;
     (void)apply_backlight;
     (void)pick_state_path;
     (void)pick_lib_cache_path;

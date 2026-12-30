@@ -1,6 +1,6 @@
 # m0pro-ui (English)
 
-An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ingenic X1000E / 64 MB RAM) running on top of stock Linux/Buildroot — keeping the stock **`hciplayer`** audio engine active and leaving the stock **Bluetooth stack** untouched on device *(note: v0.30 wires stock Realtek/BlueZ/`bluealsa` bring-up, `bluetoothctl` scan/connect, and `{mcl-setoutputway\1}` routing — **untested on hardware yet**; codec D-Bus setters & first-time pairing prompt are next)*.
+An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ingenic X1000E / 64 MB RAM) running on top of stock Linux/Buildroot — keeping the stock **`hciplayer`** audio engine active and leaving the stock **Bluetooth stack** untouched on device *(note: v0.32 includes Fix 28–32 — HD covers, async cover decoding, BT bring-up + `pair/trust/connect`, stock features & CUE virtual track expansion — **pending real-device TF card testing**; `libbtctl.so` LDAC/SBC & Synclink D-Bus setters remain WIP)*.
 
 > **Disclaimer**
 > Unofficial hobby project, not affiliated with Shanling. This repository contains **no stock firmware, no private signing keys, no sysroot libraries, and no third-party copyrighted audio**. Flash at your own risk; **delete `m0pro-ui.marker`** on your TF card to revert immediately to the stock UI or Rockbox.
@@ -8,8 +8,8 @@ An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ing
 - **Live Browser Demo (WebAssembly)**: <https://ibka512.github.io/m0pro-ui-sim/>
 - **Prebuilt Binaries (EN & ZH)**: <https://github.com/ibka512/m0pro-ui-sim/releases/latest>
 - **Chinese README & Flashing Guide**: [README.md](README.md) · [FLASHING.md](FLASHING.md) · [Engineering Postmortem (ZH)](docs/POSTMORTEM.md)
-- **Core Memory Footprint**: `1.43 MB` (`1,501,576 B`, strictly `< 1.50 MB`)
-- **Latest Fixes (v0.30)**: Native `240×240` HD cover decoding (reusing `bg_scaled`, streaming box/bilinear resampler + center crop), background `pthread` async cover decoder (latest-request-wins, zero UI stall), and initial real Bluetooth stack wiring (no fake paired devices).
+- **Core Memory Footprint**: `1.43 MB` (`1,501,592 B`, strictly `< 1.50 MB`)
+- **Latest Fixes (v0.32)**: CUE whole-image virtual track expansion (`+0 B` core RAM, same-file `0ms` `mcl-seek` switching, per-track duration & auto-advance), remaining stock features (except A–B repeat: 4.4mm balanced mode, ReplayGain, DSD D2P/DoP/Native, RTC sync, USB 3-mode, OTG `/mnt/usb`, headphone eject auto-pause, sleep power-off, safe `update.bin` reboot prompt, Synclink toggle, BT `pair/trust/connect`), plus Fix 28–30 (native `240×240` HD covers, background `pthread` async decoder, BT wiring).
 
 ## Highlights
 - **Top-Title Full-Bleed Now Playing**: unobstructed center cover (tap center for lyrics); tap `Artist · Album` for a 2-card bottom sheet with track counts to browse artist/album.

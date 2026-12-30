@@ -88,6 +88,26 @@ int m0_sort_alpha_cmp(const char *a, const char *b);
 /* Compact fast-scroll index label: "A".."Z" (English & CJK Pinyin), "あ".."わ" (Kana), "0".."9", "#". */
 const char *m0_alpha_index_label(const char *s);
 
+/* Zero-heap CUE sheet parser for whole-image FLAC/APE splitting (up to 32 tracks). */
+#define M0_CUE_MAX_TRACKS 32
+typedef struct {
+    int track_num;
+    float start_sec;
+    float end_sec; /* 0 = through end of file */
+    char title[64];
+    char performer[48];
+} m0_cue_track;
+
+typedef struct {
+    char file[96];
+    char album[64];
+    char performer[48];
+    int count;
+    m0_cue_track tracks[M0_CUE_MAX_TRACKS];
+} m0_cue_sheet;
+
+int m0_cue_parse_text(const char *utf8_cue, m0_cue_sheet *out);
+
 /* Built-in binary self-check (ID3v2, FLAC LYRICS, FLAC/MP3 embedded cover spans). */
 bool m0_lyrics_tag_self_check(void);
 

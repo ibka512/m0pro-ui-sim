@@ -2923,7 +2923,7 @@ static void handle_wheel_step(m0_ui *ui, int step) {
     if (ui->settings_page == M0_SET_PREFS) {
         int dir = (step > 0) ? 1 : -1;
         int next = ui->settings_prefs_cursor + dir;
-        if (next < 0 || next > 5) {
+        if (next < 0 || next > 6) {
             if (!ui->reduced_motion) {
                 ui->settings_prefs_spring.velocity += (float)dir * 2.4f;
                 ui->settings_prefs_spring.active = true;
@@ -3093,6 +3093,16 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->clock_hour = 14;
     ui->clock_min = 28;
     ui->clock_face = 0;
+    ui->clock_dirty = false;
+    ui->replaygain_mode = 0;
+    ui->dsd_mode = 0;
+    ui->jack_auto_pause = true;
+    ui->sleep_poweroff = false;
+    ui->sleep_poweroff_req = false;
+    ui->synclink_on = false;
+    ui->ota_available = false;
+    ui->ota_confirm_arm = false;
+    ui->ota_update_req = false;
     ui->wheel_dbl_action = M0_WS_PLAY_PAUSE;
     ui->wheel_tpl_action = M0_WS_NEXT;
     ui->enter_click_count = 0;
@@ -3686,10 +3696,10 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 }
             } else if (ui->settings_page == M0_SET_SYSTEM) {
                 if (ev->y >= 40.0f && ev->y <= 90.0f) {
-                    if (ev->x < 56.0f) ui->clock_hour = (ui->clock_hour + 23) % 24;
-                    else if (ev->x >= 76.0f && ev->x < 118.0f) ui->clock_hour = (ui->clock_hour + 1) % 24;
-                    else if (ev->x >= 122.0f && ev->x < 164.0f) ui->clock_min = (ui->clock_min + 59) % 60;
-                    else if (ev->x >= 184.0f) ui->clock_min = (ui->clock_min + 1) % 60;
+                    if (ev->x < 56.0f) { ui->clock_hour = (ui->clock_hour + 23) % 24; ui->clock_dirty = true; }
+                    else if (ev->x >= 76.0f && ev->x < 118.0f) { ui->clock_hour = (ui->clock_hour + 1) % 24; ui->clock_dirty = true; }
+                    else if (ev->x >= 122.0f && ev->x < 164.0f) { ui->clock_min = (ui->clock_min + 59) % 60; ui->clock_dirty = true; }
+                    else if (ev->x >= 184.0f) { ui->clock_min = (ui->clock_min + 1) % 60; ui->clock_dirty = true; }
                 } else if (ev->y >= 96.0f && ev->y <= 130.0f) {
                     int cf = (int)((ev->x - 10.0f) / 73.3f);
                     if (cf >= 0 && cf < 3) {
@@ -3699,6 +3709,31 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     }
                 } else if (ev->y >= 136.0f && ev->y <= 178.0f) {
                     reset_default_settings(ui);
+                }
+            } else if (ui->settings_page == M0_SET_ADVANCED) {
+                if (ev->y >= 38.0f && ev->y <= 68.0f) {
+                    ui->output_balanced = !ui->output_balanced;
+                    show_toast(ui, ui->output_balanced ? TR("4.4mm 平衡输出", "4.4mm Balanced") : TR("3.5mm 单端输出", "3.5mm SE"));
+                } else if (ev->y >= 72.0f && ev->y <= 102.0f) {
+                    ui->replaygain_mode = (ui->replaygain_mode + 1) % 3;
+                } else if (ev->y >= 106.0f && ev->y <= 136.0f) {
+                    ui->dsd_mode = (ui->dsd_mode + 1) % 3;
+                } else if (ev->y >= 140.0f && ev->y <= 170.0f) {
+                    if (ev->x < 120.0f) ui->jack_auto_pause = !ui->jack_auto_pause;
+                    else ui->sleep_poweroff = !ui->sleep_poweroff;
+                } else if (ev->y >= 174.0f && ev->y <= 204.0f) {
+                    ui->synclink_on = !ui->synclink_on;
+                    show_toast(ui, ui->synclink_on ? TR("Synclink 待反汇编接入", "Synclink WIP") : TR("Synclink 已关", "Synclink Off"));
+                } else if (ev->y >= 208.0f && ev->y <= 238.0f) {
+                    if (!ui->ota_available) {
+                        show_toast(ui, TR("未检测到 update.bin", "No update.bin"));
+                    } else if (!ui->ota_confirm_arm) {
+                        ui->ota_confirm_arm = true;
+                        show_toast(ui, TR("再点一次重启升级", "Tap again to update"));
+                    } else {
+                        ui->ota_confirm_arm = false;
+                        ui->ota_update_req = true;
+                    }
                 }
             } else if (ui->settings_page == M0_SET_WHEEL) {
                 if (ev->y >= 62.0f && ev->y <= 104.0f) {
@@ -3833,7 +3868,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
 
         if (ui->gest == M0_GEST_SETTINGS_WHEEL) {
             bool is_root = (ui->settings_page == M0_SET_ROOT);
-            int cnt = is_root ? 4 : 6;
+            int cnt = is_root ? 4 : 7;
             m0_spring *sp = is_root ? &ui->settings_wheel_spring : &ui->settings_prefs_spring;
             float max_i = (float)(cnt - 1);
             float raw = ui->wheel_aux_drag_start - dy / 46.0f;
@@ -3985,7 +4020,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
         switch (ui->gest) {
             case M0_GEST_SETTINGS_WHEEL: {
                 bool is_root = (ui->settings_page == M0_SET_ROOT);
-                int cnt = is_root ? 4 : 6;
+                int cnt = is_root ? 4 : 7;
                 m0_spring *sp = is_root ? &ui->settings_wheel_spring : &ui->settings_prefs_spring;
                 int *cur = is_root ? &ui->settings_cursor : &ui->settings_prefs_cursor;
                 if (fabsf(dy) < 6.0f && fabsf(dx) < 6.0f) {
@@ -4477,7 +4512,12 @@ void m0_ui_update(m0_ui *ui, float dt) {
             ui->screen_locked = true;
             ui->vol_hold_timer = 0.0f;
             m0_spring_snap(&ui->vol_spring, 0.0f);
-            show_toast(ui, TR("睡眠定时结束，已暂停并熄屏", "Sleep timer done"));
+            if (ui->sleep_poweroff) {
+                ui->sleep_poweroff_req = true;
+                show_toast(ui, TR("睡眠定时结束，正在关机", "Sleep timer: poweroff"));
+            } else {
+                show_toast(ui, TR("睡眠定时结束，已暂停并熄屏", "Sleep timer done"));
+            }
         }
     }
 
@@ -6470,9 +6510,9 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
     m0_gfx_fill_rrect(g, 8.0f + off_x, 5.0f, 30.0f, 30.0f, 15.0f, with_alpha(th->surface_high, s_t));
     m0_icon_back_arrow(g, 23.0f + off_x, 20.0f, 12.0f, with_alpha(th->on_surface, s_t));
 
-    const char *hdr_titles[8] = {TR("系统设置", "Settings"), TR("声音与播放", "Sound & Play"), TR("蓝牙与解码", "BT & DAC"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys"), TR("声音与功能", "Sound & Tools")};
+    const char *hdr_titles[9] = {TR("系统设置", "Settings"), TR("声音与播放", "Sound & Play"), TR("蓝牙与解码", "BT & DAC"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys"), TR("高级与更新", "Advanced"), TR("声音与功能", "Sound & Tools")};
     int pg = (int)ui->settings_page;
-    if (pg < 0 || pg > 7) pg = 0;
+    if (pg < 0 || pg > 8) pg = 0;
     m0_gfx_draw_utf8(g, 46.0f + off_x, 9.0f, 146.0f, hdr_titles[pg], 18, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
 
@@ -6579,16 +6619,17 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                                with_alpha(act ? dc : th->outline_variant, s_t * (act ? 1.0f : 0.65f)));
         }
     } else if (pg == M0_SET_PREFS) {
-        /* Unified centered perspective wheel (6 settings items, 20/18/14 px) */
-        static const char *row_t[6] = {TR("声音与播放", "Sound & Play"), TR("蓝牙与解码", "BT & DAC"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys")};
-        char row_s[6][40];
+        /* Unified centered perspective wheel (7 settings items, 20/18/14 px) */
+        static const char *row_t[7] = {TR("声音与播放", "Sound & Play"), TR("蓝牙与解码", "BT & DAC"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys"), TR("高级与更新", "Advanced")};
+        char row_s[7][40];
         snprintf(row_s[0], sizeof(row_s[0]), "EQ %s", g_eq_preset_names[ui->eq_preset]);
         snprintf(row_s[1], sizeof(row_s[1]), "%s · %s", ui->bt_mode == M0_BT_RX ? "Rx" : "Tx", g_bt_codec_names[ui->bt_codec]);
         snprintf(row_s[2], sizeof(row_s[2]), "%s",
                  ui->usb_mode == M0_USB_STORAGE ? TR("U 盘传歌", "Storage") : (ui->usb_mode == M0_USB_DAC ? "USB DAC" : TR("数字输出", "USB Out")));
         snprintf(row_s[3], sizeof(row_s[3]), TR("续播%s", "Resume %s"), ui->resume_playback ? TR("开启", "On") : TR("关闭", "Off"));
-        snprintf(row_s[4], sizeof(row_s[4]), TR("离线时钟 · %02d:%02d", "Clock · %02d:%02d"), ui->clock_hour % 24, ui->clock_min % 60);
+        snprintf(row_s[4], sizeof(row_s[4]), TR("系统时钟 · %02d:%02d", "Clock · %02d:%02d"), ui->clock_hour % 24, ui->clock_min % 60);
         snprintf(row_s[5], sizeof(row_s[5]), TR("双击：%s", "2x: %s"), g_ws_labels[(int)ui->wheel_dbl_action]);
+        snprintf(row_s[6], sizeof(row_s[6]), "%s · RG/DSD/OTA", ui->output_balanced ? "BAL" : "SE");
 
         float scroll_idx = ui->settings_prefs_spring.value;
         uint32_t lens_bg = wheel_lens_bg_color(th);
@@ -6597,7 +6638,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                           WHEEL_LENS_R, with_alpha(lens_bg, s_t));
 
         m0_gfx_set_clip(g, 0, 38, M0_W, M0_H);
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             float delta = (float)i - scroll_idx;
             float d = fabsf(delta);
             if (d >= 2.35f) continue;
@@ -6636,12 +6677,54 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         m0_gfx_reset_clip(g);
         m0_gfx_fill_vfade(g, off_x, 38.0f, M0_W, 10.0f, th->surface, 0.45f * s_t, 0.0f);
         m0_gfx_fill_vfade(g, off_x, M0_H - 12.0f, M0_W, 12.0f, th->surface, 0.0f, 0.48f * s_t);
-        for (int i = 0; i < 6; i++) {
-            float dy = WHEEL_LENS_CY + ((float)i - 2.5f) * 9.0f;
+        for (int i = 0; i < 7; i++) {
+            float dy = WHEEL_LENS_CY + ((float)i - 3.0f) * 8.5f;
             bool act = (i == ui->settings_prefs_cursor);
             m0_gfx_fill_circle(g, 232.0f + off_x, dy, act ? 2.6f : 1.5f,
                                with_alpha(act ? th->primary : th->outline_variant, s_t * (act ? 1.0f : 0.65f)));
         }
+    } else if (pg == M0_SET_ADVANCED) {
+        static const char *rg_lbl[3] = {TR("关", "Off"), TR("曲目", "Track"), TR("专辑", "Album")};
+        static const char *dsd_lbl[3] = {"D2P", "DoP", "Native"};
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 38.0f, 220.0f, 30.0f, 12.0f,
+                          with_alpha(ui->output_balanced ? th->primary_container : th->surface_container, s_t));
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 45.0f, 130.0f, TR("输出端口", "Output"), 14, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(ui->output_balanced ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_LEFT);
+        m0_gfx_draw_utf8(g, 220.0f + off_x, 45.0f, 96.0f, ui->output_balanced ? "4.4mm BAL" : "3.5mm SE", 13, M0_WEIGHT_MEDIUM,
+                         with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 72.0f, 220.0f, 30.0f, 12.0f, with_alpha(th->surface_container, s_t));
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 79.0f, 130.0f, "ReplayGain", 14, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
+        m0_gfx_draw_utf8(g, 220.0f + off_x, 79.0f, 80.0f, rg_lbl[ui->replaygain_mode % 3], 13, M0_WEIGHT_MEDIUM,
+                         with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 106.0f, 220.0f, 30.0f, 12.0f, with_alpha(th->surface_container, s_t));
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 113.0f, 130.0f, TR("DSD 输出", "DSD Mode"), 14, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
+        m0_gfx_draw_utf8(g, 220.0f + off_x, 113.0f, 80.0f, dsd_lbl[ui->dsd_mode % 3], 13, M0_WEIGHT_MEDIUM,
+                         with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 140.0f, 106.0f, 30.0f, 12.0f,
+                          with_alpha(ui->jack_auto_pause ? th->primary_container : th->surface_container, s_t));
+        m0_gfx_draw_utf8(g, 63.0f + off_x, 147.0f, 96.0f, ui->jack_auto_pause ? TR("拔耳机停:开", "Jack:On") : TR("拔耳机停:关", "Jack:Off"),
+                         12, M0_WEIGHT_MEDIUM,
+                         with_alpha(ui->jack_auto_pause ? th->on_primary_container : th->on_surface_variant, s_t), M0_ALIGN_CENTER);
+        m0_gfx_fill_rrect(g, 124.0f + off_x, 140.0f, 106.0f, 30.0f, 12.0f,
+                          with_alpha(ui->sleep_poweroff ? th->primary_container : th->surface_container, s_t));
+        m0_gfx_draw_utf8(g, 177.0f + off_x, 147.0f, 96.0f, ui->sleep_poweroff ? TR("定时关机:开", "SlpOff:On") : TR("定时关机:关", "SlpOff:Off"),
+                         12, M0_WEIGHT_MEDIUM,
+                         with_alpha(ui->sleep_poweroff ? th->on_primary_container : th->on_surface_variant, s_t), M0_ALIGN_CENTER);
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 174.0f, 220.0f, 30.0f, 12.0f, with_alpha(th->surface_container, s_t));
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 181.0f, 130.0f, "Synclink", 14, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
+        m0_gfx_draw_utf8(g, 220.0f + off_x, 181.0f, 90.0f, ui->synclink_on ? TR("待接入", "WIP") : TR("关", "Off"), 13, M0_WEIGHT_MEDIUM,
+                         with_alpha(ui->synclink_on ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_RIGHT);
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 208.0f, 220.0f, 30.0f, 12.0f,
+                          with_alpha(ui->ota_confirm_arm ? th->primary_container : th->surface_high, s_t));
+        m0_gfx_draw_utf8(g, 120.0f + off_x, 215.0f, 204.0f,
+                         !ui->ota_available ? TR("TF 卡升级（未发现包）", "OTA (No update.bin)")
+                                            : (ui->ota_confirm_arm ? TR("再点确认重启升级", "Tap again: Reboot OTA")
+                                                                   : TR("TF 卡固件升级", "TF Firmware Update")),
+                         12, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(ui->ota_confirm_arm ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_CENTER);
     } else if (pg == M0_SET_AUDIO) {
         /* 6 EQ preset chips (24px tall, 12px text) */
         for (int p = 0; p < 6; p++) {
