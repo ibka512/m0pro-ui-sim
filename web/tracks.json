@@ -1,0 +1,65 @@
+[
+  {
+    "idx": 0,
+    "title": "星月夜",
+    "artist": "Warsic,ib_ka",
+    "album": "为你的黑夜呼唤月光",
+    "duration": 108,
+    "audio": "audio/0.mp3",
+    "cover": "covers/0.jpg"
+  },
+  {
+    "idx": 1,
+    "title": "Forget",
+    "artist": "ib_ka",
+    "album": "Puberty",
+    "duration": 163,
+    "audio": "audio/1.mp3",
+    "cover": "covers/1.jpg"
+  },
+  {
+    "idx": 2,
+    "title": "The Cat of Morning Glory",
+    "artist": "ib_ka",
+    "album": "Puberty",
+    "duration": 50,
+    "audio": "audio/2.mp3",
+    "cover": "covers/2.jpg"
+  },
+  {
+    "idx": 3,
+    "title": "Zephry Dance",
+    "artist": "ib_ka",
+    "album": "Puberty",
+    "duration": 90,
+    "audio": "audio/3.mp3",
+    "cover": "covers/3.jpg"
+  },
+  {
+    "idx": 4,
+    "title": "インジゴ（indigo）",
+    "artist": "ib_ka",
+    "album": "インジゴ",
+    "duration": 75,
+    "audio": "audio/4.mp3",
+    "cover": "covers/4.jpg"
+  },
+  {
+    "idx": 5,
+    "title": "雨月，青春期",
+    "artist": "ib_ka",
+    "album": "Falling notes",
+    "duration": 118,
+    "audio": "audio/5.mp3",
+    "cover": "covers/5.jpg"
+  },
+  {
+    "idx": 6,
+    "title": "追逐星空的鸽子",
+    "artist": "雪葉/青蓝/ib_ka",
+    "album": "X岛之声",
+    "duration": 257,
+    "audio": "audio/6.mp3",
+    "cover": "covers/6.jpg"
+  }
+]

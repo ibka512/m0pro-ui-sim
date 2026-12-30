@@ -32,11 +32,11 @@ jobs:
             src/m0_spring.c src/m0_theme.c src/m0_lyrics_tag.c \
             src/m0_gfx.c src/m0_ui.c src/main_wasm.c \
             -sALLOW_MEMORY_GROWTH=1 \
-            -sEXPORTED_FUNCTIONS='["_wasm_init","_wasm_frame","_wasm_ptr","_wasm_wheel","_wasm_key"]' \
-            -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAP32"]' \
+            -sEXPORTED_FUNCTIONS='["_wasm_init","_wasm_frame","_wasm_ptr","_wasm_wheel","_wasm_key","_wasm_reset_tracks","_wasm_add_track","_wasm_set_cover","_wasm_commit_tracks","_wasm_active_orig_idx","_wasm_is_playing","_wasm_volume","_wasm_track_pos","_wasm_sync_audio_time","_wasm_audio_ended","_malloc","_free"]' \
+            -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAP32","ccall"]' \
             -o dist/m0pro.js
-          cp web/index.html dist/index.html
-          ls -lh dist/
+          cp -r web/* dist/
+          ls -lh dist/ dist/covers/ dist/audio/
 
       - uses: actions/upload-pages-artifact@v3
         with:
