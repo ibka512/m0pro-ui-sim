@@ -388,7 +388,11 @@ static void request_preview_cover(m0_ui *ui, int track_idx) {
     }
     if (ui->preview_cover_want != track_idx) {
         ui->preview_cover_want = track_idx;
-        ui->preview_cover_timer = 0.12f;
+        /* Non-resetting deadline throttle: fast spinning keeps updating covers live (~10Hz cap)
+         * instead of starving until the wheel fully stops! */
+        if (ui->preview_cover_timer <= 0.0f) {
+            ui->preview_cover_timer = 0.08f;
+        }
     }
 }
 
@@ -1169,6 +1173,9 @@ static void load_active_track_assets(m0_ui *ui, bool instant_theme) {
     if (!ui) return;
     load_lyrics_for_active_track(ui);
     const char *rpath = m0_ui_track_path(ui, ui->active_track);
+    if (ui->real_tracks_active && rpath && rpath[0]) {
+        ui->real_duration_sec = m0_tag_read_duration_sec(rpath);
+    }
     if (rpath && rpath[0] && ui->cover_loader) {
         if (ui->real_cover_track != ui->active_track || !ui->real_cover_valid) {
             if (ui->preview_cover_valid && ui->preview_cover_track == ui->active_track) {
@@ -2228,6 +2235,37 @@ static void register_enter_click(m0_ui *ui) {
     ui->enter_click_timer = 0.35f;
 }
 
+static void execute_power_single(m0_ui *ui) {
+    if (ui->screen_locked) {
+        ui->screen_locked = false;
+        ui->idle_timer = 0.0f;
+        show_toast(ui, "已唤醒屏幕");
+    } else {
+        ui->screen_locked = true;
+        ui->vol_hold_timer = 0.0f;
+        m0_spring_snap(&ui->vol_spring, 0.0f);
+    }
+    ui->dirty = true;
+}
+
+static void register_power_click(m0_ui *ui) {
+    if (ui->wheel_dbl_action == M0_WS_OFF && ui->wheel_tpl_action == M0_WS_OFF) {
+        execute_power_single(ui);
+        return;
+    }
+    ui->pwr_click_count++;
+    if (ui->pwr_click_count >= 3) {
+        ui->pwr_click_count = 0;
+        ui->pwr_click_timer = 0.0f;
+        if (ui->wheel_tpl_action != M0_WS_OFF) {
+            execute_wheel_shortcut(ui, ui->wheel_tpl_action);
+        }
+        return;
+    }
+    ui->pwr_click_timer = 0.30f;
+    ui->dirty = true;
+}
+
 /* Split UTF-8 text into 1 or 2 lines that strictly fit within max_w px without breaking codepoints. */
 static int wrap_utf8_two_lines(m0_gfx *g, const char *text, int px_size, m0_font_weight w,
                                float max_w, char *line1, size_t n1, char *line2, size_t n2) {
@@ -2779,6 +2817,8 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->wheel_tpl_action = M0_WS_NEXT;
     ui->enter_click_count = 0;
     ui->enter_click_timer = 0.0f;
+    ui->pwr_click_count = 0;
+    ui->pwr_click_timer = 0.0f;
 
     /* Pocket TXT Reader defaults (Round 11) */
     ui->reader_mode = M0_RDR_CLOSED;
@@ -2956,12 +2996,17 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             execute_wheel_shortcut(ui, ui->wheel_tpl_action);
             return;
         }
-        if ((ev->type == M0_IN_KEY && ev->key == M0_KEY_POWER) ||
-            ev->type == M0_IN_POINTER_DOWN) {
+        if (ev->type == M0_IN_KEY && ev->key == M0_KEY_POWER) {
+            register_power_click(ui);
+            return;
+        }
+        if (ev->type == M0_IN_POINTER_DOWN) {
             ui->screen_locked = false;
             ui->idle_timer = 0.0f;
             ui->enter_click_count = 0;
             ui->enter_click_timer = 0.0f;
+            ui->pwr_click_count = 0;
+            ui->pwr_click_timer = 0.0f;
             show_toast(ui, "已唤醒屏幕");
         }
         return;
@@ -2993,9 +3038,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 set_playing(ui, !ui->playing);
                 break;
             case M0_KEY_POWER:
-                ui->screen_locked = true;
-                ui->vol_hold_timer = 0.0f;
-                m0_spring_snap(&ui->vol_spring, 0.0f);
+                register_power_click(ui);
                 break;
             case M0_KEY_LYRICS:
                 if (ui->qs_spring.target > 0.5f) {
@@ -4048,6 +4091,21 @@ void m0_ui_update(m0_ui *ui, float dt) {
             }
         }
     }
+    /* Real hardware wheel button (KEY_POWER): 1x=lock/wake, 2x/3x=shortcut without toggling screen */
+    if (ui->pwr_click_timer > 0.0f) {
+        ui->pwr_click_timer -= dt;
+        if (ui->pwr_click_timer <= 0.0f) {
+            int cnt = ui->pwr_click_count;
+            ui->pwr_click_count = 0;
+            ui->pwr_click_timer = 0.0f;
+            if (cnt == 1) {
+                execute_power_single(ui);
+            } else if (cnt == 2) {
+                execute_wheel_shortcut(ui, ui->wheel_dbl_action);
+            }
+            ui->dirty = true;
+        }
+    }
 
     /* On-The-Go long-press detection on unlocked list/filter track rows */
     if (!ui->screen_locked && ui->gest == M0_GEST_PENDING_LIST && !ui->onthego_open) {
@@ -4178,7 +4236,9 @@ void m0_ui_update(m0_ui *ui, float dt) {
         !(ui->real_cover_valid && ui->real_cover_track == ui->preview_cover_want)) {
         if (ui->preview_cover_timer > 0.0f) {
             ui->preview_cover_timer -= dt;
-        } else {
+        }
+        if (ui->preview_cover_timer <= 0.0f) {
+            ui->preview_cover_timer = 0.0f;
             const char *ppath = m0_ui_track_path(ui, ui->preview_cover_want);
             if (ppath && ppath[0] &&
                 ui->cover_loader(ui->cover_loader_ctx, ppath, ui->preview_cover, M0_COVER_SIZE)) {
@@ -4196,8 +4256,9 @@ void m0_ui_update(m0_ui *ui, float dt) {
         }
     }
 
-    /* Lazy 1-per-frame real thumbnail decode for visible Play Queue rows */
-    if (!ui->screen_locked && ui->queue_open && ui->cover_loader) {
+    /* Lazy 1-per-frame real thumbnail decode for visible Play Queue rows (deferred until sheet settles) */
+    if (!ui->screen_locked && ui->queue_open && ui->cover_loader &&
+        !ui->queue_spring.active && ui->queue_spring.value > 0.88f) {
         qthumb_step_decode(ui);
     }
 
@@ -5814,7 +5875,11 @@ static void render_queue_sheet(m0_ui *ui, float q_raw) {
 
     float q_scroll = ui->queue_wheel_spring.value;
     m0_gfx_set_clip(g, 0, (int)q_view_top, M0_W, M0_H);
-    for (int slot = 0; slot < ui->queue_count; slot++) {
+    int q_start = (int)floorf(q_scroll) - 3;
+    int q_end = (int)ceilf(q_scroll) + 3;
+    if (q_start < 0) q_start = 0;
+    if (q_end >= ui->queue_count) q_end = ui->queue_count - 1;
+    for (int slot = q_start; slot <= q_end; slot++) {
         float delta = (float)slot - q_scroll;
         float d = fabsf(delta);
         if (d >= 2.35f) continue;
@@ -5870,7 +5935,7 @@ static void render_queue_sheet(m0_ui *ui, float q_raw) {
                 if (is_now) snprintf(sbuf, sizeof(sbuf), "正在播放");
                 else if (slot == 1) snprintf(sbuf, sizeof(sbuf), "下一首播放");
                 else snprintf(sbuf, sizeof(sbuf), "队列第 %d 首", slot + 1);
-                uint32_t sub_col = m0_color_lerp_oklab(lens_bg, th->on_primary_container, 0.80f);
+                uint32_t sub_col = ui_blend_rgb(lens_bg, th->on_primary_container, 0.80f);
                 m0_gfx_draw_utf8(g, text_x, cy + 4.0f, max_w, sbuf, 14, M0_WEIGHT_REGULAR,
                                  with_alpha(sub_col, sub_a), M0_ALIGN_LEFT);
             }
@@ -5887,8 +5952,8 @@ static void render_queue_sheet(m0_ui *ui, float q_raw) {
             }
         } else {
             uint32_t tcol = (font_px >= 18)
-                                ? m0_color_lerp_oklab(th->surface, th->on_surface, 0.90f)
-                                : m0_color_lerp_oklab(th->surface, th->on_surface_variant, 0.92f);
+                                ? ui_blend_rgb(th->surface, th->on_surface, 0.90f)
+                                : ui_blend_rgb(th->surface, th->on_surface_variant, 0.92f);
             float title_y = cy - (float)font_px * 0.58f;
             m0_gfx_draw_utf8(g, text_x, title_y, (float)M0_W - text_x - 16.0f, m0_ui_track_title(ui, tid),
                              font_px, w, with_alpha(tcol, row_a), M0_ALIGN_LEFT);
@@ -6065,7 +6130,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                                  font_px, w, with_alpha(th->on_primary_container, row_a), M0_ALIGN_LEFT);
                 float sub_a = smoothstepf(0.45f, 0.12f, d) * row_a;
                 if (sub_a > 0.02f) {
-                    uint32_t sub_col = m0_color_lerp_oklab(lens_bg, th->on_primary_container, 0.80f);
+                    uint32_t sub_col = ui_blend_rgb(lens_bg, th->on_primary_container, 0.80f);
                     m0_gfx_draw_utf8(g, tx, cy + 4.0f, 174.0f, row_s[i], 14, M0_WEIGHT_REGULAR,
                                      with_alpha(sub_col, sub_a), M0_ALIGN_LEFT);
                 }
@@ -6689,7 +6754,7 @@ bool m0_ui_needs_redraw(const m0_ui *ui) {
         ui->gest != M0_GEST_NONE || ui->bt_scanning || ui->lib_scanning ||
         ui->toast_timer > 0.0f || ui->vol_hold_timer > 0.0f ||
         ui->index_hud_timer > 0.0f || ui->power_confirm_timer > 0.0f ||
-        ui->ipc_meter_hold > 0.0f || ui->enter_click_timer > 0.0f) {
+        ui->ipc_meter_hold > 0.0f || ui->enter_click_timer > 0.0f || ui->pwr_click_timer > 0.0f) {
         return true;
     }
     if (!ui->screen_locked && ui->cover_loader && ui->trans_spring.value < 0.25f &&
@@ -7316,14 +7381,31 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
             for (int i = 0; i < M; i++) free(imgs[i]);
             return false;
         }
-        /* QA: Verify single-press KEY_POWER toggles lock -> unlock */
+        /* QA: Verify single-press KEY_POWER toggles lock -> unlock after multi-click window,
+         * AND double/triple KEY_POWER trigger wheel shortcuts without toggling lock! */
         m0_input_event kpwr = {M0_IN_KEY, 0, 0, 0, M0_KEY_POWER};
         m0_ui_handle_input(ui, &kpwr, 1.0f / 60.0f);
+        for (int k = 0; k < 20; k++) m0_ui_update(ui, 0.02f);
         bool locked1 = ui->screen_locked;
         m0_ui_handle_input(ui, &kpwr, 1.0f / 60.0f);
+        for (int k = 0; k < 20; k++) m0_ui_update(ui, 0.02f);
         bool locked2 = ui->screen_locked;
-        if (!locked1 || locked2) {
-            fprintf(stderr, "[Fix2 QA] FAIL KEY_POWER toggle %d -> %d\n", (int)locked1, (int)locked2);
+        bool was_pl = ui->playing;
+        m0_ui_handle_input(ui, &kpwr, 1.0f / 60.0f);
+        m0_ui_update(ui, 0.08f);
+        m0_ui_handle_input(ui, &kpwr, 1.0f / 60.0f);
+        for (int k = 0; k < 20; k++) m0_ui_update(ui, 0.02f);
+        bool dbl_ok = (ui->playing != was_pl && !ui->screen_locked);
+        int tr_tpl = ui->active_track;
+        m0_ui_handle_input(ui, &kpwr, 1.0f / 60.0f);
+        m0_ui_update(ui, 0.06f);
+        m0_ui_handle_input(ui, &kpwr, 1.0f / 60.0f);
+        m0_ui_update(ui, 0.06f);
+        m0_ui_handle_input(ui, &kpwr, 1.0f / 60.0f);
+        bool tpl_ok = (ui->active_track != tr_tpl && !ui->screen_locked);
+        if (!locked1 || locked2 || !dbl_ok || !tpl_ok) {
+            fprintf(stderr, "[Fix2 QA] FAIL KEY_POWER lock=%d->%d dbl=%d tpl=%d\n",
+                    (int)locked1, (int)locked2, (int)dbl_ok, (int)tpl_ok);
             for (int i = 0; i < M; i++) free(imgs[i]);
             return false;
         }
@@ -7731,6 +7813,7 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
         /* Screen lock strictly ignores wheel / Up / Down / Space / Left / Enter */
         m0_input_event k_p = {M0_IN_KEY, 0, 0, 0, M0_KEY_POWER};
         m0_ui_handle_input(ui, &k_p, 1.0f / 60.0f);
+        for (int k = 0; k < 20; k++) m0_ui_update(ui, 0.02f);
         if (!ui->screen_locked || ui->vol_hold_timer != 0.0f) goto fail;
         vol_before = ui->volume;
         int tr_before = ui->active_track;
@@ -7753,8 +7836,10 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
         }
         /* Power wakes, re-lock + screen tap wakes */
         m0_ui_handle_input(ui, &k_p, 1.0f / 60.0f);
+        for (int k = 0; k < 20; k++) m0_ui_update(ui, 0.02f);
         if (ui->screen_locked) goto fail;
         m0_ui_handle_input(ui, &k_p, 1.0f / 60.0f);
+        for (int k = 0; k < 20; k++) m0_ui_update(ui, 0.02f);
         if (!ui->screen_locked) goto fail;
         m0_input_event wake_tap = {M0_IN_POINTER_DOWN, 120.0f, 120.0f, 0, M0_KEY_NONE};
         m0_ui_handle_input(ui, &wake_tap, 1.0f / 60.0f);

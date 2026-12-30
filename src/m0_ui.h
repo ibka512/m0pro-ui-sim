@@ -311,6 +311,8 @@ typedef struct {
     m0_wheel_shortcut wheel_tpl_action; /* default: NEXT */
     int enter_click_count;
     float enter_click_timer;
+    int pwr_click_count;
+    float pwr_click_timer;
 
     /* Pocket TXT Reader (Round 11 + real TF card .txt hook, compact pointers only) */
     m0_reader_mode reader_mode;

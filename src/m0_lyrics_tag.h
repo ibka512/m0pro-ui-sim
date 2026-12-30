@@ -78,6 +78,9 @@ bool m0_tag_read_meta(const char *audio_path,
                       char *artist, size_t acap,
                       char *album, size_t alcap);
 
+/* Fast zero-heap real audio duration reader (seconds): FLAC STREAMINFO, WAV fmt/data, MP3 Xing/VBRI/CBR. */
+int m0_tag_read_duration_sec(const char *audio_path);
+
 /* Case-insensitive alphabetical comparator for song titles, artists, and albums.
  * Order (Option 1): A-Z mixed with CJK Pinyin initials -> Japanese Kana Gojuon (あ..わ) -> digits 0-9 -> symbols/other. */
 int m0_sort_alpha_cmp(const char *a, const char *b);

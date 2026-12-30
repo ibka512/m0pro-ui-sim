@@ -198,7 +198,8 @@ void m0_gfx_fill_rrect_corners(m0_gfx *g,
                                float r_br,
                                float r_bl,
                                uint32_t color) {
-    if (w <= 0.0f || h <= 0.0f || ((color >> 24) & 0xFFu) == 0) return;
+    uint32_t a8 = (color >> 24) & 0xFFu;
+    if (w <= 0.0f || h <= 0.0f || a8 == 0) return;
     float max_r = (w < h ? w : h) * 0.5f;
     r_tl = clampf(r_tl, 0.0f, max_r);
     r_tr = clampf(r_tr, 0.0f, max_r);
@@ -214,17 +215,66 @@ void m0_gfx_fill_rrect_corners(m0_gfx *g,
     int y0 = clampi((int)floorf(y) - 1, g->clip_y0, g->clip_y1);
     int x1 = clampi((int)ceilf(x + w) + 1, g->clip_x0, g->clip_x1);
     int y1 = clampi((int)ceilf(y + h) + 1, g->clip_y0, g->clip_y1);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    float top_rm = (r_tl > r_tr) ? r_tl : r_tr;
+    float bot_rm = (r_bl > r_br) ? r_bl : r_br;
+    int iy0 = clampi((int)ceilf(y + top_rm + 0.6f), y0, y1);
+    int iy1 = clampi((int)floorf(y + h - bot_rm - 0.6f), iy0, y1);
+    int sx0 = clampi((int)ceilf(x + 0.6f), x0, x1);
+    int sx1 = clampi((int)floorf(x + w - 0.6f), sx0, x1);
+    int tx0 = clampi((int)ceilf(x + r_tl + 0.6f), x0, x1);
+    int tx1 = clampi((int)floorf(x + w - r_tr - 0.6f), tx0, x1);
+    int bx0 = clampi((int)ceilf(x + r_bl + 0.6f), x0, x1);
+    int bx1 = clampi((int)floorf(x + w - r_br - 0.6f), bx0, x1);
+    int top_solid_y = (int)ceilf(y + 0.6f);
+    int bot_solid_y = (int)floorf(y + h - 0.6f);
 
     for (int py = y0; py < y1; py++) {
         float fy = (float)py + 0.5f;
         bool top = (fy < cy);
-        for (int px = x0; px < x1; px++) {
-            float fx = (float)px + 0.5f;
-            float r = (fx < cx) ? (top ? r_tl : r_bl) : (top ? r_tr : r_br);
-            float d = sdf_rrect(fx, fy, cx, cy, hx, hy, r);
-            if (d < 0.6f) {
-                float cov = clampf(0.5f - d, 0.0f, 1.0f);
-                blend_at(g, px, py, color, cov);
+        uint32_t *row = g->fb + py * M0_W;
+        if (py >= iy0 && py < iy1 && sx0 < sx1) {
+            for (int px = x0; px < sx0; px++) {
+                float fx = (float)px + 0.5f;
+                float r = top ? r_tl : r_bl;
+                float d = sdf_rrect(fx, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+            fill_span_u32(row, sx0, sx1, color, a8);
+            for (int px = sx1; px < x1; px++) {
+                float fx = (float)px + 0.5f;
+                float r = top ? r_tr : r_br;
+                float d = sdf_rrect(fx, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+        } else if (py >= top_solid_y && py < bot_solid_y) {
+            int lx = top ? tx0 : bx0;
+            int rx = top ? tx1 : bx1;
+            if (lx < rx) {
+                for (int px = x0; px < lx; px++) {
+                    float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, top ? r_tl : r_bl);
+                    if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+                }
+                fill_span_u32(row, lx, rx, color, a8);
+                for (int px = rx; px < x1; px++) {
+                    float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, top ? r_tr : r_br);
+                    if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+                }
+                continue;
+            }
+            for (int px = x0; px < x1; px++) {
+                float fx = (float)px + 0.5f;
+                float r = (fx < cx) ? (top ? r_tl : r_bl) : (top ? r_tr : r_br);
+                float d = sdf_rrect(fx, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+        } else {
+            for (int px = x0; px < x1; px++) {
+                float fx = (float)px + 0.5f;
+                float r = (fx < cx) ? (top ? r_tl : r_bl) : (top ? r_tr : r_br);
+                float d = sdf_rrect(fx, fy, cx, cy, hx, hy, r);
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
             }
         }
     }
@@ -246,15 +296,30 @@ void m0_gfx_stroke_rrect(m0_gfx *g, float x, float y, float w, float h, float r,
     int y0 = clampi((int)floorf(y - thickness) - 1, g->clip_y0, g->clip_y1);
     int x1 = clampi((int)ceilf(x + w + thickness) + 1, g->clip_x0, g->clip_x1);
     int y1 = clampi((int)ceilf(y + h + thickness) + 1, g->clip_y0, g->clip_y1);
+    /* Skip the empty interior box completely (~90% fewer pixels evaluated!) */
+    int ix0 = (int)ceilf(x + thickness + 1.5f);
+    int ix1 = (int)floorf(x + w - thickness - 1.5f);
+    int iy0 = (int)ceilf(y + r + 0.6f);
+    int iy1 = (int)floorf(y + h - r - 0.6f);
 
     for (int py = y0; py < y1; py++) {
         float fy = (float)py + 0.5f;
-        for (int px = x0; px < x1; px++) {
-            float fx = (float)px + 0.5f;
-            float d = fabsf(sdf_rrect(fx, fy, cx, cy, hx, hy, r) + half_t) - half_t;
-            if (d < 0.6f) {
-                float cov = clampf(0.5f - d, 0.0f, 1.0f);
-                blend_at(g, px, py, color, cov);
+        bool skip_mid = (py >= iy0 && py < iy1 && ix0 < ix1);
+        if (skip_mid) {
+            int lx1 = (ix0 < x1) ? ix0 : x1;
+            int rx0 = (ix1 > x0) ? ix1 : x0;
+            for (int px = x0; px < lx1; px++) {
+                float d = fabsf(sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, r) + half_t) - half_t;
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+            for (int px = rx0; px < x1; px++) {
+                float d = fabsf(sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, r) + half_t) - half_t;
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            }
+        } else {
+            for (int px = x0; px < x1; px++) {
+                float d = fabsf(sdf_rrect((float)px + 0.5f, fy, cx, cy, hx, hy, r) + half_t) - half_t;
+                if (d < 0.6f) blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
             }
         }
     }
@@ -473,18 +538,35 @@ void m0_gfx_fill_radial_glow(m0_gfx *g, float cx, float cy, float radius, uint32
     int y0 = clampi((int)floorf(cy - radius), g->clip_y0, g->clip_y1);
     int x1 = clampi((int)ceilf(cx + radius), g->clip_x0, g->clip_x1);
     int y1 = clampi((int)ceilf(cy + radius), g->clip_y0, g->clip_y1);
+    if (x0 >= x1 || y0 >= y1) return;
 
     uint32_t col = 0xFF000000u | (rgb_color & 0x00FFFFFFu);
-    float inv_r = 1.0f / radius;
+    uint32_t cr = (col >> 16) & 0xFFu;
+    uint32_t cg = (col >> 8) & 0xFFu;
+    uint32_t cb = col & 0xFFu;
+    int32_t max_a = (int32_t)(clampf(max_alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
+    if (max_a <= 0) return;
+    float inv_r2 = 1.0f / (radius * radius);
     for (int py = y0; py < y1; py++) {
-        float dy = ((float)py + 0.5f - cy) * inv_r;
+        float dy = (float)py + 0.5f - cy;
+        float dy2 = dy * dy;
+        float rem = radius * radius - dy2;
+        if (rem <= 0.0f) continue;
+        uint32_t *row = g->fb + py * M0_W;
         for (int px = x0; px < x1; px++) {
-            float dx = ((float)px + 0.5f - cx) * inv_r;
-            float d2 = dx * dx + dy * dy;
+            float dx = (float)px + 0.5f - cx;
+            float d2 = (dx * dx + dy2) * inv_r2;
             if (d2 < 1.0f) {
-                float f = 1.0f - sqrtf(d2);
-                float a = f * f * max_alpha;
-                blend_at(g, px, py, col, a);
+                /* Zero sqrtf: smooth quadratic radial falloff in integer blend */
+                float f = 1.0f - d2;
+                uint32_t a8 = (uint32_t)(f * f * (float)max_a + 0.5f);
+                if (a8 == 0) continue;
+                uint32_t ia = 255u - a8;
+                uint32_t dst = row[px];
+                uint32_t r = m0_div255(cr * a8 + ((dst >> 16) & 0xFFu) * ia);
+                uint32_t gr = m0_div255(cg * a8 + ((dst >> 8) & 0xFFu) * ia);
+                uint32_t b = m0_div255(cb * a8 + (dst & 0xFFu) * ia);
+                row[px] = 0xFF000000u | (r << 16) | (gr << 8) | b;
             }
         }
     }
@@ -658,24 +740,77 @@ void m0_gfx_blit_rrect_scaled(m0_gfx *g,
     int y0 = clampi((int)floorf(dst_y) - 1, g->clip_y0, g->clip_y1);
     int x1 = clampi((int)ceilf(dst_x + dst_w) + 1, g->clip_x0, g->clip_x1);
     int y1 = clampi((int)ceilf(dst_y + dst_h) + 1, g->clip_y0, g->clip_y1);
+    if (x0 >= x1 || y0 >= y1) return;
 
-    for (int py = y0; py < y1; py++) {
+    /* Fast Q16 integer sampling + skip SDF inside the straight interior of rounded thumbnails */
+    int32_t max_sx = (src_w - 1) << 16;
+    int32_t max_sy = (src_h - 1) << 16;
+    int32_t step_x = (int32_t)((double)max_sx / (double)dst_w);
+    int32_t step_y = (int32_t)((double)max_sy / (double)dst_h);
+    int32_t base_sx = (int32_t)((((double)x0 + 0.5 - (double)dst_x) / (double)dst_w) * (double)max_sx);
+    int32_t sy = (int32_t)((((double)y0 + 0.5 - (double)dst_y) / (double)dst_h) * (double)max_sy);
+    uint32_t a8 = (uint32_t)(alpha * 255.0f + 0.5f);
+    uint32_t inv_a = 255u - a8;
+    int iy0 = (int)ceilf(dst_y + dst_r + 0.6f);
+    int iy1 = (int)floorf(dst_y + dst_h - dst_r - 0.6f);
+    int sx0 = (int)ceilf(dst_x + (specular_rim ? 1.5f : 0.6f));
+    int sx1 = (int)floorf(dst_x + dst_w - (specular_rim ? 1.5f : 0.6f));
+    int ix0 = (int)ceilf(dst_x + dst_r + 0.6f);
+    int ix1 = (int)floorf(dst_x + dst_w - dst_r - 0.6f);
+
+    for (int py = y0; py < y1; py++, sy += step_y) {
         float fy = (float)py + 0.5f;
         float v = (fy - dst_y) / dst_h;
-        for (int px = x0; px < x1; px++) {
-            float fx = (float)px + 0.5f;
-            float d = sdf_rrect(fx, fy, cx, cy, hx, hy, dst_r);
+        int32_t csy = (sy < 0) ? 0 : ((sy > max_sy) ? max_sy : sy);
+        int iy = csy >> 16;
+        int iy1s = (iy + 1 < src_h) ? (iy + 1) : iy;
+        uint32_t fyf = (uint32_t)((csy >> 8) & 0xFF);
+        uint32_t ifyf = 256u - fyf;
+        const uint32_t *srow0 = src + iy * src_w;
+        const uint32_t *srow1 = src + iy1s * src_w;
+        uint32_t *drow = g->fb + py * M0_W;
+        int32_t sx = base_sx;
+        int mid_x0 = (py >= iy0 && py < iy1) ? sx0 : ix0;
+        int mid_x1 = (py >= iy0 && py < iy1) ? sx1 : ix1;
+        bool has_mid = (!specular_rim && mid_x0 < mid_x1 &&
+                        py >= (int)ceilf(dst_y + 0.6f) && py < (int)floorf(dst_y + dst_h - 0.6f));
+        for (int px = x0; px < x1; px++, sx += step_x) {
+            int32_t csx = (sx < 0) ? 0 : ((sx > max_sx) ? max_sx : sx);
+            int ix = csx >> 16;
+            int ix1s = (ix + 1 < src_w) ? (ix + 1) : ix;
+            uint32_t fx = (uint32_t)((csx >> 8) & 0xFF);
+            uint32_t ifx = 256u - fx;
+            uint32_t w00 = ifx * ifyf, w10 = fx * ifyf, w01 = ifx * fyf, w11 = fx * fyf;
+            uint32_t c00 = srow0[ix], c10 = srow0[ix1s], c01 = srow1[ix], c11 = srow1[ix1s];
+            uint32_t r = (((c00 >> 16) & 0xFFu) * w00 + ((c10 >> 16) & 0xFFu) * w10 +
+                          ((c01 >> 16) & 0xFFu) * w01 + ((c11 >> 16) & 0xFFu) * w11) >> 16;
+            uint32_t gr = (((c00 >> 8) & 0xFFu) * w00 + ((c10 >> 8) & 0xFFu) * w10 +
+                           ((c01 >> 8) & 0xFFu) * w01 + ((c11 >> 8) & 0xFFu) * w11) >> 16;
+            uint32_t b = ((c00 & 0xFFu) * w00 + (c10 & 0xFFu) * w10 +
+                          (c01 & 0xFFu) * w01 + (c11 & 0xFFu) * w11) >> 16;
+            if (has_mid && px >= mid_x0 && px < mid_x1) {
+                if (a8 >= 254u) {
+                    drow[px] = 0xFF000000u | (r << 16) | (gr << 8) | b;
+                } else {
+                    uint32_t dst = drow[px];
+                    drow[px] = 0xFF000000u |
+                               (m0_div255(r * a8 + ((dst >> 16) & 0xFFu) * inv_a) << 16) |
+                               (m0_div255(gr * a8 + ((dst >> 8) & 0xFFu) * inv_a) << 8) |
+                               m0_div255(b * a8 + (dst & 0xFFu) * inv_a);
+                }
+                continue;
+            }
+            float fxf = (float)px + 0.5f;
+            float d = sdf_rrect(fxf, fy, cx, cy, hx, hy, dst_r);
             if (d < 0.6f) {
-                float cov = clampf(0.5f - d, 0.0f, 1.0f) * alpha;
-                float u = (fx - dst_x) / dst_w;
-                uint32_t col = sample_bilinear(src, src_w, src_h, u, v);
+                uint32_t col = 0xFF000000u | (r << 16) | (gr << 8) | b;
                 if (specular_rim && d > -1.35f && d < 0.1f) {
-                    /* Subtle 1px inner specular highlight so dark covers separate cleanly from #0B0C0E. */
                     float rim = clampf(1.0f - fabsf(d + 0.55f) / 0.8f, 0.0f, 1.0f);
                     float top_boost = (v < 0.35f) ? 1.4f : 0.85f;
                     col = blend_pixel(col, 0xFFFFFFFFu, (uint8_t)(rim * 34.0f * top_boost));
                 }
-                blend_at(g, px, py, col, cov);
+                uint32_t ca8 = (uint32_t)(clampf(0.5f - d, 0.0f, 1.0f) * alpha * 255.0f + 0.5f);
+                if (ca8 > 0) drow[px] = blend_pixel(drow[px], col, (uint8_t)ca8);
             }
         }
     }
