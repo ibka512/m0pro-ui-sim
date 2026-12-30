@@ -220,6 +220,20 @@ typedef struct {
     int bg_hd_tried_track;
     uint32_t cover_gen;
     bool dirty;
+    /* Settled Now Playing zero-ghosting partial-redraw state (~36 B, zero extra framebuffers) */
+    bool np_fast_ready;
+    bool np_fast_marquee_title;
+    bool np_fast_marquee_sub;
+    int np_fast_track;
+    int np_fast_dur;
+    uint32_t np_fast_cover_gen;
+    uint32_t np_fast_surface;
+    uint32_t np_fast_primary;
+    uint8_t np_fast_brightness_q;
+    uint8_t np_fast_clock_h;
+    uint8_t np_fast_clock_m;
+    uint8_t np_fast_bat;
+    uint8_t np_fast_flags;
     /* Tiny 7-slot 44x44 LRU thumbnail cache for Play Queue visible rows (52.9 KB total) */
     uint32_t qthumb_px[M0_QTHUMB_SLOTS][M0_QTHUMB_SIZE * M0_QTHUMB_SIZE];
     int qthumb_track[M0_QTHUMB_SLOTS];

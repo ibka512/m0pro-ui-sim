@@ -38,6 +38,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -55,6 +56,7 @@
 #include <linux/input.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #endif
 
 extern m0_font_provider m0_platform_ft_font_init(const char *font_path);
@@ -2617,6 +2619,7 @@ static void resampler_horiz_bilinear(const m0_cover_resampler *rs, const uint8_t
 
 static void resampler_push_row(m0_cover_resampler *rs, int sy, const uint8_t *row) {
     if (!rs->out_argb || rs->cur_dy >= rs->dst_size) return;
+    if ((sy & 63) == 0) sched_yield();
     if (sy < rs->y0 || sy >= rs->y0 + rs->crop) return;
     int cy = sy - rs->y0;
     if (!rs->upscale) {
@@ -3142,10 +3145,12 @@ static void hw_open_inputs(linux_hw *hw) {
     }
 }
 
-static uint32_t fb565_quick_hash(const uint16_t *fb565) {
-    /* Sample every 3rd word for super-fast dirty frame detection on X1000E */
-    uint32_t h = 2166136261u;
-    for (int i = 0; i < M0_W * M0_H; i += 3) {
+static uint32_t fb565_quick_hash_rows(const uint16_t *fb565, int y0, int y1) {
+    /* Seed with dirty span so partial vs full hash never collide; sample every 3rd word. */
+    uint32_t h = 2166136261u ^ ((uint32_t)y0 << 16) ^ (uint32_t)y1;
+    int start = y0 * M0_W;
+    int end = y1 * M0_W;
+    for (int i = start; i < end; i += 3) {
         h ^= (uint32_t)fb565[i];
         h *= 16777619u;
     }
@@ -3157,27 +3162,38 @@ static void hw_blit(linux_hw *hw, const m0_gfx *g, bool force_pan) {
     static uint32_t last_hash = 0;
     static bool has_last = false;
     if (!hw->fb_map || !g) return;
-    uint32_t hval = fb565_quick_hash(g->fb565);
+
+    uint32_t w = hw->vinfo.xres < M0_W ? hw->vinfo.xres : M0_W;
+    uint32_t h = hw->vinfo.yres < M0_H ? hw->vinfo.yres : M0_H;
+    int y0 = 0;
+    int y1 = (int)h;
+    /* Safe single-page (yoffset=0) dirty-row blit: untouched rows remain intact on page 0. */
+    if (!force_pan && has_last && g->dirty_y0 >= 0 && g->dirty_y1 <= (int)h && g->dirty_y0 < g->dirty_y1) {
+        y0 = g->dirty_y0;
+        y1 = g->dirty_y1;
+    }
+
+    uint32_t hval = fb565_quick_hash_rows(g->fb565, y0, y1);
     if (!force_pan && has_last && hval == last_hash) {
         return; /* Frame unchanged: skip memory copy & FBIOPAN_DISPLAY DMA kick */
     }
     has_last = true;
     last_hash = hval;
 
-    uint32_t w = hw->vinfo.xres < M0_W ? hw->vinfo.xres : M0_W;
-    uint32_t h = hw->vinfo.yres < M0_H ? hw->vinfo.yres : M0_H;
     if (hw->vinfo.bits_per_pixel == 16) {
         if (w == M0_W && hw->finfo.line_length == M0_W * sizeof(uint16_t)) {
-            memcpy(hw->fb_map, g->fb565, (size_t)M0_W * (size_t)h * sizeof(uint16_t));
+            memcpy(hw->fb_map + (size_t)y0 * hw->finfo.line_length,
+                   g->fb565 + y0 * M0_W,
+                   (size_t)(y1 - y0) * (size_t)M0_W * sizeof(uint16_t));
         } else {
-            for (uint32_t y = 0; y < h; y++) {
-                memcpy(hw->fb_map + y * hw->finfo.line_length,
+            for (int y = y0; y < y1; y++) {
+                memcpy(hw->fb_map + (size_t)y * hw->finfo.line_length,
                        g->fb565 + y * M0_W, w * sizeof(uint16_t));
             }
         }
     } else if (hw->vinfo.bits_per_pixel == 32) {
-        for (uint32_t y = 0; y < h; y++) {
-            memcpy(hw->fb_map + y * hw->finfo.line_length, g->fb + y * M0_W, w * sizeof(uint32_t));
+        for (int y = y0; y < y1; y++) {
+            memcpy(hw->fb_map + (size_t)y * hw->finfo.line_length, g->fb + y * M0_W, w * sizeof(uint32_t));
         }
     }
     /* Trigger Ingenic jz-fb SLCD DMA push to GC9A01 panel */
@@ -3416,7 +3432,18 @@ static bool test_hd_cover_and_resampler(m0_font_provider font) {
     return ok;
 }
 
-/* ---- Async Single-Worker Cover Decoder (zero UI frame stall, latest-request-wins) ---- */
+/* ---- Async Single-Worker Cover Decoder (zero UI frame stall, latest-request-wins, 6-slot LRU) ---- */
+#define M0_ASYNC_CACHE_SLOTS 6
+
+typedef struct {
+    bool valid;
+    bool ok;
+    int size;
+    uint32_t age;
+    char path[512];
+    uint32_t px[M0_W * M0_H];
+} m0_async_cache_slot;
+
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -3433,13 +3460,52 @@ typedef struct {
     char res_path[512];
     int res_size;
     uint32_t res_px[M0_W * M0_H];
+    m0_async_cache_slot *cache; /* worker-private 6-slot 240x240 LRU (~1.35 MB heap, outside UI core) */
     bool (*decode_fn)(void *, const char *, uint32_t *, int);
     void *decode_ctx;
 } m0_async_cover;
 
+static void async_downsample_argb(const uint32_t *src, int src_sz, uint32_t *dst, int dst_sz) {
+    if (src_sz == dst_sz) {
+        memcpy(dst, src, (size_t)dst_sz * (size_t)dst_sz * sizeof(uint32_t));
+        return;
+    }
+    for (int dy = 0; dy < dst_sz; dy++) {
+        int sy0 = (dy * src_sz) / dst_sz;
+        int sy1 = ((dy + 1) * src_sz) / dst_sz;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > src_sz) sy1 = src_sz;
+        uint32_t *drow = dst + dy * dst_sz;
+        for (int dx = 0; dx < dst_sz; dx++) {
+            int sx0 = (dx * src_sz) / dst_sz;
+            int sx1 = ((dx + 1) * src_sz) / dst_sz;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > src_sz) sx1 = src_sz;
+            uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (int sy = sy0; sy < sy1; sy++) {
+                const uint32_t *srow = src + sy * src_sz;
+                for (int sx = sx0; sx < sx1; sx++) {
+                    uint32_t c = srow[sx];
+                    sr += (c >> 16) & 0xFFu;
+                    sg += (c >> 8) & 0xFFu;
+                    sb += c & 0xFFu;
+                    cnt++;
+                }
+            }
+            if (cnt == 0) cnt = 1;
+            drow[dx] = 0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+        }
+    }
+}
+
 static void *m0_async_cover_worker(void *arg) {
     m0_async_cover *ac = (m0_async_cover *)arg;
     static uint32_t scratch[M0_W * M0_H];
+    uint32_t cache_clock = 0;
+#if defined(__linux__) && !defined(M0_PLATFORM_DRYRUN)
+    /* Lower only this worker thread's priority on Linux NPTL so hciplayer (nice -10) & UI (nice 0) win CPU */
+    (void)setpriority(PRIO_PROCESS, 0, 10);
+#endif
     for (;;) {
         char path[512];
         int dst_size = 0;
@@ -3460,7 +3526,62 @@ static void *m0_async_cover_worker(void *arg) {
 
         bool ok = false;
         if (dst_size > 0 && dst_size <= M0_W && ac->decode_fn) {
-            ok = ac->decode_fn(ac->decode_ctx, path, scratch, dst_size);
+            bool hit = false;
+            if (ac->cache) {
+                for (int i = 0; i < M0_ASYNC_CACHE_SLOTS; i++) {
+                    m0_async_cache_slot *cs = &ac->cache[i];
+                    if (!cs->valid || strcmp(cs->path, path) != 0) continue;
+                    if (!cs->ok) {
+                        cs->age = ++cache_clock;
+                        ok = false;
+                        hit = true;
+                        break;
+                    }
+                    if (cs->size >= dst_size) {
+                        cs->age = ++cache_clock;
+                        async_downsample_argb(cs->px, cs->size, scratch, dst_size);
+                        ok = true;
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) {
+                m0_async_cache_slot *slot = NULL;
+                if (ac->cache) {
+                    int victim = 0;
+                    uint32_t best_age = UINT32_MAX;
+                    for (int i = 0; i < M0_ASYNC_CACHE_SLOTS; i++) {
+                        if (ac->cache[i].valid && strcmp(ac->cache[i].path, path) == 0) {
+                            victim = i;
+                            break;
+                        }
+                        if (!ac->cache[i].valid) {
+                            victim = i;
+                            break;
+                        }
+                        if (ac->cache[i].age < best_age) {
+                            best_age = ac->cache[i].age;
+                            victim = i;
+                        }
+                    }
+                    slot = &ac->cache[victim];
+                }
+                /* Decode swipe/preview covers at native 240x240 so subsequent HD upgrade is a 0ms RAM hit! */
+                int decode_sz = (slot && dst_size >= M0_COVER_SIZE) ? M0_W : dst_size;
+                uint32_t *dec_dst = slot ? slot->px : scratch;
+                ok = ac->decode_fn(ac->decode_ctx, path, dec_dst, decode_sz);
+                if (slot) {
+                    slot->valid = true;
+                    slot->ok = ok;
+                    slot->size = decode_sz;
+                    slot->age = ++cache_clock;
+                    memcpy(slot->path, path, sizeof(slot->path));
+                    if (ok) {
+                        async_downsample_argb(slot->px, decode_sz, scratch, dst_size);
+                    }
+                }
+            }
         }
 
         pthread_mutex_lock(&ac->mu);
@@ -3483,14 +3604,23 @@ static bool m0_async_cover_start(m0_async_cover *ac,
     memset(ac, 0, sizeof(*ac));
     ac->decode_fn = decode_fn;
     ac->decode_ctx = decode_ctx;
-    if (pthread_mutex_init(&ac->mu, NULL) != 0) return false;
+    ac->cache = (m0_async_cache_slot *)calloc(M0_ASYNC_CACHE_SLOTS, sizeof(m0_async_cache_slot));
+    if (pthread_mutex_init(&ac->mu, NULL) != 0) {
+        free(ac->cache);
+        ac->cache = NULL;
+        return false;
+    }
     if (pthread_cond_init(&ac->cv, NULL) != 0) {
         pthread_mutex_destroy(&ac->mu);
+        free(ac->cache);
+        ac->cache = NULL;
         return false;
     }
     if (pthread_create(&ac->thread, NULL, m0_async_cover_worker, ac) != 0) {
         pthread_cond_destroy(&ac->cv);
         pthread_mutex_destroy(&ac->mu);
+        free(ac->cache);
+        ac->cache = NULL;
         return false;
     }
     ac->started = true;
@@ -3506,6 +3636,8 @@ static void m0_async_cover_stop(m0_async_cover *ac) {
     pthread_join(ac->thread, NULL);
     pthread_cond_destroy(&ac->cv);
     pthread_mutex_destroy(&ac->mu);
+    free(ac->cache);
+    ac->cache = NULL;
     ac->started = false;
 }
 
@@ -3722,6 +3854,295 @@ static bool test_async_cover_state_machine(m0_font_provider font) {
 
     m0_async_cover_stop(&ac);
     return ok;
+}
+
+typedef struct {
+    int total_calls;
+    int per_track[4];
+} fix33_cov_stats;
+
+static bool fix33_dedup_decode_cb(void *ctx, const char *path, uint32_t *out, int dst_size) {
+    fix33_cov_stats *st = (fix33_cov_stats *)ctx;
+    if (st) st->total_calls++;
+    if (!path || !out || dst_size <= 0) return false;
+    int idx = -1;
+    if (strstr(path, "t0")) idx = 0;
+    else if (strstr(path, "t1")) idx = 1;
+    else if (strstr(path, "t2")) idx = 2;
+    else if (strstr(path, "noart3")) idx = 3;
+    if (st && idx >= 0 && idx < 4) st->per_track[idx]++;
+    if (idx == 3) return false;
+    uint32_t cols[3] = {0xFFE04020u, 0xFF20C060u, 0xFF3060E0u};
+    uint32_t col = (idx >= 0 && idx < 3) ? cols[idx] : 0xFF808080u;
+    int total = dst_size * dst_size;
+    for (int i = 0; i < total; i++) out[i] = col;
+    return true;
+}
+
+static bool fix33_fail_rasterize(void *ctx, uint32_t cp, int px, m0_font_weight w, m0_glyph_bitmap *out) {
+    (void)ctx; (void)cp; (void)px; (void)w;
+    if (out) memset(out, 0xAA, sizeof(*out)); /* poison output before failing to prove victim stays intact */
+    return false;
+}
+
+static bool test_fix33_perf(m0_font_provider font) {
+    /* 1) Glyph O(1) hash table under LRU eviction (>256 distinct glyphs) + failed rasterize safety */
+    static m0_gfx gtmp;
+    m0_gfx_init(&gtmp, font);
+    for (int i = 0; i < 270; i++) {
+        uint32_t cp = (uint32_t)(0x4E00 + i);
+        char utf8[4];
+        utf8[0] = (char)(0xE0u | ((cp >> 12) & 0x0Fu));
+        utf8[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        utf8[2] = (char)(0x80u | (cp & 0x3Fu));
+        utf8[3] = '\0';
+        (void)m0_gfx_measure_utf8(&gtmp, utf8, 14, M0_WEIGHT_REGULAR);
+    }
+    uint32_t misses_before = gtmp.glyph_misses;
+    uint32_t hits_before = gtmp.glyph_hits;
+    /* Re-measure last 100 glyphs -> must be 100% O(1) hits with 0 misses */
+    for (int i = 170; i < 270; i++) {
+        uint32_t cp = (uint32_t)(0x4E00 + i);
+        char utf8[4];
+        utf8[0] = (char)(0xE0u | ((cp >> 12) & 0x0Fu));
+        utf8[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        utf8[2] = (char)(0x80u | (cp & 0x3Fu));
+        utf8[3] = '\0';
+        (void)m0_gfx_measure_utf8(&gtmp, utf8, 14, M0_WEIGHT_REGULAR);
+    }
+    bool glyph_ok = (gtmp.glyph_used == M0_GLYPH_CACHE_CAP) &&
+                    (gtmp.glyph_misses == misses_before) &&
+                    (gtmp.glyph_hits >= hits_before + 100u);
+    /* Failed rasterize while full must NOT clobber LRU victim bitmap */
+    if (glyph_ok) {
+        int lru_idx = 0;
+        uint32_t best_t = UINT32_MAX;
+        for (int i = 0; i < M0_GLYPH_CACHE_CAP; i++) {
+            if (gtmp.glyph_cache[i].last_used < best_t) {
+                best_t = gtmp.glyph_cache[i].last_used;
+                lru_idx = i;
+            }
+        }
+        int orig_adv = gtmp.glyph_cache[lru_idx].bmp.advance_x;
+        m0_font_provider saved_font = gtmp.font;
+        gtmp.font.rasterize = fix33_fail_rasterize;
+        (void)m0_gfx_measure_utf8(&gtmp, "Z", 22, M0_WEIGHT_SEMIBOLD);
+        gtmp.font = saved_font;
+        glyph_ok = (gtmp.glyph_cache[lru_idx].valid == 1) &&
+                   (gtmp.glyph_cache[lru_idx].bmp.advance_x == orig_adv);
+    }
+    if (!glyph_ok) {
+        fprintf(stderr, "DIAG-FIX33-GLYPH: used=%u hits=%u->%u misses=%u->%u\n",
+                gtmp.glyph_used, hits_before, gtmp.glyph_hits, misses_before, gtmp.glyph_misses);
+        return false;
+    }
+
+    /* 2) Settled Now Playing zero-ghosting partial redraw: bit-exact match vs full render */
+    static uint32_t snap_fb[M0_W * M0_H];
+    static uint16_t snap_565[M0_W * M0_H];
+    static m0_real_catalog fcat;
+    memset(&fcat, 0, sizeof(fcat));
+    fcat.track_count = 2;
+    fcat.track_titles[0] = "Short Title";
+    fcat.track_artist[0] = 0;
+    fcat.track_album[0] = 0;
+    fcat.track_titles[1] = "超长测试曲目名称 Very Long Marquee Track Title For Bit Exact Partial Redraw";
+    fcat.track_artist[1] = 1;
+    fcat.track_album[1] = 1;
+    fcat.artist_count = 2;
+    fcat.artist_names[0] = "Artist A";
+    fcat.artist_names[1] = "Very Long Artist Name For Marquee Subtitle Check";
+    fcat.album_count = 2;
+    fcat.album_names[0] = "Album A";
+    fcat.album_names[1] = "Very Long Album Name For Marquee Subtitle Verification";
+    static const char *const fpaths[2] = {"/tmp/f33_short.flac", "/tmp/f33_long.flac"};
+
+    m0_ui_init(&g_ui, font);
+    m0_ui_load_real_tracks(&g_ui, fpaths, 2);
+    m0_ui_set_real_catalog(&g_ui, &fcat);
+    g_ui.real_duration_sec = 215;
+    g_ui.track_pos_sec = 42.0f;
+    g_ui.playing = true;
+    m0_spring_snap(&g_ui.trans_spring, 1.0f);
+    m0_spring_snap(&g_ui.play_morph_spring, 1.0f);
+    m0_spring_snap(&g_ui.play_color_spring, 1.0f);
+    m0_spring_snap(&g_ui.wave_amp_spring, 1.0f);
+    m0_spring_snap(&g_ui.theme_spring, 1.0f);
+
+    bool partial_ok = true;
+    float test_bright[2] = {1.0f, 0.65f};
+    for (int bi = 0; bi < 2 && partial_ok; bi++) {
+        g_ui.active_track = 0;
+        g_ui.brightness = test_bright[bi];
+        g_ui.np_fast_ready = false;
+        g_ui.dirty = true;
+        m0_ui_render(&g_ui); /* full frame seeds fb/fb565 & np_fast_ready */
+        m0_ui_update(&g_ui, 0.04f);
+        m0_ui_render(&g_ui); /* fast partial path */
+        bool used_partial = (g_ui.gfx.dirty_y0 == 152 && g_ui.gfx.dirty_y1 == M0_H);
+        memcpy(snap_fb, g_ui.gfx.fb, sizeof(snap_fb));
+        memcpy(snap_565, g_ui.gfx.fb565, sizeof(snap_565));
+        g_ui.np_fast_ready = false;
+        g_ui.dirty = true;
+        m0_ui_render(&g_ui); /* forced full frame at identical state */
+        bool exact = (memcmp(snap_565, g_ui.gfx.fb565, sizeof(snap_565)) == 0) &&
+                     (memcmp(snap_fb, g_ui.gfx.fb, sizeof(snap_fb)) == 0);
+        if (!used_partial || !exact) {
+            int diffs = 0;
+            for (int p = 0; p < M0_W * M0_H; p++) if (snap_565[p] != g_ui.gfx.fb565[p]) diffs++;
+            fprintf(stderr, "DIAG-FIX33-PARTIAL-SHORT(b=%.2f): used=%d dirty=%d..%d diffs=%d\n",
+                    (double)test_bright[bi], (int)used_partial, g_ui.gfx.dirty_y0, g_ui.gfx.dirty_y1, diffs);
+            partial_ok = false;
+        }
+    }
+    /* Long marquee title + subtitle partial redraw at brightness = 0.80 */
+    if (partial_ok) {
+        g_ui.active_track = 1;
+        g_ui.brightness = 0.80f;
+        g_ui.marquee_phase = 1.2f;
+        g_ui.np_fast_ready = false;
+        g_ui.dirty = true;
+        m0_ui_render(&g_ui);
+        m0_ui_update(&g_ui, 0.05f);
+        m0_ui_render(&g_ui);
+        bool used_mq = (g_ui.gfx.dirty_y0 == 21 && g_ui.gfx.dirty_y1 == M0_H &&
+                        g_ui.np_fast_marquee_title && g_ui.np_fast_marquee_sub);
+        memcpy(snap_fb, g_ui.gfx.fb, sizeof(snap_fb));
+        memcpy(snap_565, g_ui.gfx.fb565, sizeof(snap_565));
+        g_ui.np_fast_ready = false;
+        g_ui.dirty = true;
+        m0_ui_render(&g_ui);
+        bool exact = (memcmp(snap_565, g_ui.gfx.fb565, sizeof(snap_565)) == 0) &&
+                     (memcmp(snap_fb, g_ui.gfx.fb, sizeof(snap_fb)) == 0);
+        if (!used_mq || !exact) {
+            int diffs = 0;
+            for (int p = 0; p < M0_W * M0_H; p++) if (snap_565[p] != g_ui.gfx.fb565[p]) diffs++;
+            fprintf(stderr, "DIAG-FIX33-PARTIAL-MARQUEE: used=%d dirty=%d..%d diffs=%d\n",
+                    (int)used_mq, g_ui.gfx.dirty_y0, g_ui.gfx.dirty_y1, diffs);
+            partial_ok = false;
+        }
+    }
+    /* Opening overlay (Quick Settings) MUST invalidate fast path and render full 0..240 */
+    if (partial_ok) {
+        m0_spring_snap(&g_ui.qs_spring, 1.0f);
+        m0_ui_render(&g_ui);
+        if (g_ui.np_fast_ready || g_ui.gfx.dirty_y0 != 0 || g_ui.gfx.dirty_y1 != M0_H) {
+            fprintf(stderr, "DIAG-FIX33-OVERLAY: ready=%d dirty=%d..%d\n",
+                    (int)g_ui.np_fast_ready, g_ui.gfx.dirty_y0, g_ui.gfx.dirty_y1);
+            partial_ok = false;
+        }
+        m0_spring_snap(&g_ui.qs_spring, 0.0f);
+    }
+    m0_ui_set_real_catalog(&g_ui, NULL);
+    if (!partial_ok) return false;
+
+    /* 3) Lock screen while playing skips redundant 60fps redraws until minute/track/dirty changes */
+    g_ui.playing = true;
+    g_ui.screen_locked = true;
+    g_ui.toast_timer = 0.0f;
+    g_ui.vol_hold_timer = 0.0f;
+    m0_spring_snap(&g_ui.vol_spring, 0.0f);
+    m0_spring_snap(&g_ui.theme_spring, 1.0f);
+    g_ui.dirty = true;
+    m0_ui_render(&g_ui);
+    m0_ui_update(&g_ui, 0.016f);
+    bool lock_skip_ok = !m0_ui_needs_redraw(&g_ui);
+    g_ui.clock_min = (g_ui.clock_min + 1) % 60;
+    g_ui.dirty = true;
+    bool lock_wake_ok = m0_ui_needs_redraw(&g_ui);
+    g_ui.screen_locked = false;
+    if (!lock_skip_ok || !lock_wake_ok) {
+        fprintf(stderr, "DIAG-FIX33-LOCK: skip=%d wake=%d\n", (int)lock_skip_ok, (int)lock_wake_ok);
+        return false;
+    }
+
+    /* 4) Cover deduplication & anti-thrashing (single decode per unique track + no-art no-retry) */
+    static m0_async_cover ac;
+    fix33_cov_stats st;
+    memset(&st, 0, sizeof(st));
+    if (!m0_async_cover_start(&ac, fix33_dedup_decode_cb, &st)) return false;
+
+    static const char *const cpaths[4] = {
+        "/tmp/f33_t0.flac", "/tmp/f33_t1.flac", "/tmp/f33_t2.flac", "/tmp/f33_noart3.flac"
+    };
+    m0_ui_init(&g_ui, font);
+    m0_ui_set_async_cover_loader(&g_ui, m0_async_cover_poll, &ac);
+    m0_ui_load_real_tracks(&g_ui, cpaths, 4);
+    m0_spring_snap(&g_ui.trans_spring, 1.0f);
+    for (int i = 0; i < 300; i++) {
+        m0_ui_update(&g_ui, 0.016f);
+        if (g_ui.real_cover_valid && g_ui.bg_hd_valid && g_ui.bg_hd_track == 0 &&
+            g_ui.swipe_prev_track == 3 && g_ui.swipe_next_track == 1) break;
+        struct timespec nap = {0, 2000000L};
+        (void)nanosleep(&nap, NULL);
+    }
+    bool step1_ok = g_ui.real_cover_valid && g_ui.bg_hd_valid && g_ui.bg_hd_track == 0 &&
+                    g_ui.swipe_prev_track == 3 && !g_ui.swipe_prev_valid &&
+                    g_ui.swipe_next_track == 1 && g_ui.swipe_next_valid &&
+                    st.per_track[0] == 1 && st.per_track[1] == 1 && st.per_track[3] == 1 &&
+                    st.total_calls == 3;
+    /* Switch next to track 1: HD upgrade of t1 MUST hit worker 240x240 LRU cache (0 extra decode!) */
+    {
+        m0_input_event rkey = {M0_IN_KEY, 0, 0, 0, M0_KEY_RIGHT};
+        m0_ui_handle_input(&g_ui, &rkey, 0.016f);
+        m0_spring_snap(&g_ui.swipe_spring, 0.0f);
+    }
+    for (int i = 0; i < 300; i++) {
+        m0_ui_update(&g_ui, 0.016f);
+        if (g_ui.real_cover_valid && g_ui.bg_hd_valid && g_ui.bg_hd_track == 1 &&
+            g_ui.swipe_prev_track == 0 && g_ui.swipe_next_track == 2) break;
+        struct timespec nap = {0, 2000000L};
+        (void)nanosleep(&nap, NULL);
+    }
+    bool step2_ok = g_ui.bg_hd_valid && g_ui.bg_hd_track == 1 &&
+                    g_ui.swipe_prev_track == 0 && g_ui.swipe_next_track == 2 &&
+                    st.per_track[0] == 1 && st.per_track[1] == 1 &&
+                    st.per_track[2] == 1 && st.per_track[3] == 1 &&
+                    st.total_calls == 4;
+    /* Preview no-art track in list view across 15 update ticks -> must NOT retry decode! */
+    m0_spring_snap(&g_ui.trans_spring, 0.0f);
+    g_ui.list_cursor = 3;
+    g_ui.preview_cover_want = 3;
+    g_ui.preview_cover_timer = 0.0f;
+    for (int i = 0; i < 30; i++) {
+        m0_ui_update(&g_ui, 0.02f);
+        struct timespec nap = {0, 1000000L};
+        (void)nanosleep(&nap, NULL);
+    }
+    bool step3_ok = (st.per_track[3] == 1 && st.total_calls == 4);
+    m0_ui_set_async_cover_loader(&g_ui, NULL, NULL);
+    m0_async_cover_stop(&ac);
+    if (!step1_ok || !step2_ok || !step3_ok) {
+        fprintf(stderr, "DIAG-FIX33-DEDUP: s1=%d s2=%d s3=%d total=%d per=[%d,%d,%d,%d]\n",
+                (int)step1_ok, (int)step2_ok, (int)step3_ok, st.total_calls,
+                st.per_track[0], st.per_track[1], st.per_track[2], st.per_track[3]);
+        return false;
+    }
+
+    /* 5) Host micro-benchmark: 200 settled Now Playing frames */
+    m0_ui_init(&g_ui, font);
+    g_ui.playing = true;
+    g_ui.real_duration_sec = 200;
+    g_ui.track_pos_sec = 60.0f;
+    g_ui.brightness = 1.0f;
+    m0_spring_snap(&g_ui.trans_spring, 1.0f);
+    m0_spring_snap(&g_ui.play_morph_spring, 1.0f);
+    m0_spring_snap(&g_ui.play_color_spring, 1.0f);
+    m0_spring_snap(&g_ui.wave_amp_spring, 1.0f);
+    m0_spring_snap(&g_ui.theme_spring, 1.0f);
+    m0_ui_render(&g_ui); /* seed full frame */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int f = 0; f < 200; f++) {
+        m0_ui_update(&g_ui, 0.016f);
+        m0_ui_render(&g_ui);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double us_per_frame = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 +
+                           (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3) / 200.0;
+    printf("[Fix33 Bench] settled NP host=%.1f us/frame (dirty=%d..%d, mem=%zu B)\n",
+           us_per_frame, g_ui.gfx.dirty_y0, g_ui.gfx.dirty_y1, m0_ui_core_memory_bytes());
+    return true;
 }
 
 static bool test_bt_hw_wiring(m0_font_provider font) {
@@ -4781,25 +5202,27 @@ static int run_self_test(const char *font_path) {
     bool fix31_ok = test_fix31_stock_features(font);
     /* Verify Fix 32 CUE whole-image expansion to virtual tracks + 0ms same-file seek */
     bool cue_expand_ok = test_cue_expand_library(font);
+    /* Verify Fix 33 perf hotpath, zero-ghosting partial redraw, lock idle skip & cover dedup */
+    bool fix33_ok = test_fix33_perf(font);
 
     /* Verify UI core memory strictly < 1.50 MB */
     bool mem_ok = (m0_ui_core_memory_bytes() < (size_t)(1.50 * 1024.0 * 1024.0));
 
     if (scan_cnt != 3 || !sort_ok || !cache_ok || !fmt_ok || !audio_hw_ok || !gapless_ipc_ok || !boot_pol_ok ||
         !m3u_ok || !gbk_reader_ok || !pwr_dedupe_ok || !tag_cat_ok || !rotary_ok || !no_demo_ok || !state_fav_ok ||
-        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !mem_ok) {
-        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d mem=%d)\n",
+        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !fix33_ok || !mem_ok) {
+        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d f33=%d mem=%d)\n",
                 scan_cnt, (int)sort_ok, (int)cache_ok, (int)fmt_ok, (int)audio_hw_ok,
                 (int)gapless_ipc_ok, (int)boot_pol_ok, (int)m3u_ok, (int)gbk_reader_ok,
                 (int)pwr_dedupe_ok, (int)tag_cat_ok,
                 (int)rotary_ok, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
                 (int)no_demo_ok, (int)state_fav_ok, (int)folder_create_ok, (int)no_cutoff_ok,
-                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)mem_ok);
+                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)fix33_ok, (int)mem_ok);
         m0_platform_ft_font_shutdown();
         return 1;
     }
 
-    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | mem=%.2fMB\n",
+    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | fix33-perf=OK | mem=%.2fMB\n",
            nonzero_total, px565, scan_cnt, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
            (double)m0_ui_core_memory_bytes() / (1024.0 * 1024.0));
 

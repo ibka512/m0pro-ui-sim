@@ -89,6 +89,8 @@ static inline float sdf_rrect(float px, float py, float cx, float cy, float hx, 
 void m0_gfx_init(m0_gfx *g, m0_font_provider font) {
     memset(g, 0, sizeof(*g));
     g->font = font;
+    g->dirty_y0 = 0;
+    g->dirty_y1 = M0_H;
     m0_gfx_reset_clip(g);
 }
 
@@ -438,10 +440,18 @@ void m0_gfx_fill_morph_cookie(m0_gfx *g,
                               float rot_rad,
                               float morph_t,
                               uint32_t color) {
-    if (((color >> 24) & 0xFFu) == 0) return;
+    uint32_t a8 = (color >> 24) & 0xFFu;
+    if (a8 == 0) return;
     float m = clampf(morph_t, -0.08f, 1.08f);
     float hx = rect_w * 0.5f;
     float hy = rect_h * 0.5f;
+
+    /* Fast path: paused state (pure rounded rectangle, zero trig/sqrt per pixel) */
+    if (m <= 0.001f && m >= -0.001f) {
+        m0_gfx_fill_rrect(g, cx - hx, cy - hy, rect_w, rect_h, rect_r, color);
+        return;
+    }
+
     float max_ext_x = (hx > (cookie_r + lobe_amp)) ? hx : (cookie_r + lobe_amp);
     float max_ext_y = (hy > (cookie_r + lobe_amp)) ? hy : (cookie_r + lobe_amp);
 
@@ -449,23 +459,123 @@ void m0_gfx_fill_morph_cookie(m0_gfx *g,
     int y0 = clampi((int)floorf(cy - max_ext_y - 3.0f), g->clip_y0, g->clip_y1);
     int x1 = clampi((int)ceilf(cx + max_ext_x + 3.0f), g->clip_x0, g->clip_x1);
     int y1 = clampi((int)ceilf(cy + max_ext_y + 3.0f), g->clip_y0, g->clip_y1);
+    if (x0 >= x1 || y0 >= y1) return;
 
     float flobes = (float)lobes;
+    bool pure_cookie = (m >= 0.999f && m <= 1.001f);
+    bool fast_8lobe = (lobes == 8);
+    float cr8 = fast_8lobe ? cosf(8.0f * rot_rad) : 0.0f;
+    float sr8 = fast_8lobe ? sinf(8.0f * rot_rad) : 0.0f;
+
+    /* Fast path: settled playing state (pure cookie).
+     * Fill interior circle with solid integer span (skips ~75% pixels);
+     * on the thin AA rim, compute cos/sin(8*(theta-rot)) algebraically with ZERO atan2f/sinf/cosf! */
+    if (pure_cookie) {
+        float r_in = cookie_r - lobe_amp - 1.5f;
+        if (r_in < 0.0f) r_in = 0.0f;
+        float r_out = cookie_r + lobe_amp + 1.5f;
+        float r_in2 = r_in * r_in;
+        float r_out2 = r_out * r_out;
+        float amp_lobes = lobe_amp * flobes;
+
+        for (int py = y0; py < y1; py++) {
+            float dy = ((float)py + 0.5f) - cy;
+            float dy2 = dy * dy;
+            if (dy2 >= r_out2) continue;
+            float out_dx = sqrtf(r_out2 - dy2);
+            int rx0 = clampi((int)floorf(cx - out_dx) - 1, x0, x1);
+            int rx1 = clampi((int)ceilf(cx + out_dx) + 1, x0, x1);
+            if (rx0 >= rx1) continue;
+
+            int ix0 = rx1, ix1 = rx0;
+            if (dy2 < r_in2) {
+                float in_dx = sqrtf(r_in2 - dy2);
+                ix0 = clampi((int)ceilf(cx - in_dx), rx0, rx1);
+                ix1 = clampi((int)floorf(cx + in_dx), ix0, rx1);
+                if (ix0 < ix1) {
+                    fill_span_u32(g->fb + py * M0_W, ix0, ix1, color, a8);
+                }
+            }
+            for (int seg = 0; seg < 2; seg++) {
+                int sx = (seg == 0) ? rx0 : ((ix0 < ix1) ? ix1 : rx1);
+                int ex = (seg == 0) ? ((ix0 < ix1) ? ix0 : rx1) : rx1;
+                for (int px = sx; px < ex; px++) {
+                    float dx = ((float)px + 0.5f) - cx;
+                    float r2 = dx * dx + dy2;
+                    if (r2 >= r_out2) continue;
+                    float rad = sqrtf(r2);
+                    float c_na, s_na;
+                    if (fast_8lobe && rad > 1e-4f) {
+                        float inv_r = 1.0f / rad;
+                        float c1 = dx * inv_r;
+                        float s1 = dy * inv_r;
+                        float c2 = c1 * c1 - s1 * s1;
+                        float s2 = 2.0f * c1 * s1;
+                        float c4 = c2 * c2 - s2 * s2;
+                        float s4 = 2.0f * c2 * s2;
+                        float c8 = c4 * c4 - s4 * s4;
+                        float s8 = 2.0f * c4 * s4;
+                        c_na = c8 * cr8 + s8 * sr8;
+                        s_na = s8 * cr8 - c8 * sr8;
+                    } else {
+                        float ang = atan2f(dy, dx) - rot_rad;
+                        c_na = cosf(flobes * ang);
+                        s_na = sinf(flobes * ang);
+                    }
+                    float f = rad - (cookie_r + lobe_amp * c_na);
+                    float dr_dth = -amp_lobes * s_na;
+                    float grad = sqrtf(1.0f + (dr_dth * dr_dth) / (r2 + 9.0f));
+                    float d = f / grad;
+                    if (d < 0.6f) {
+                        blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    float amp_lobes = lobe_amp * flobes;
+    float r_solid = (cookie_r - lobe_amp < (hx < hy ? hx : hy)) ? (cookie_r - lobe_amp) : (hx < hy ? hx : hy);
+    r_solid -= 1.8f;
+    float r_solid2 = (r_solid > 0.0f) ? (r_solid * r_solid) : 0.0f;
+
     for (int py = y0; py < y1; py++) {
         float fy = (float)py + 0.5f;
         float dy = fy - cy;
+        float dy2 = dy * dy;
         for (int px = x0; px < x1; px++) {
             float fx = (float)px + 0.5f;
             float dx = fx - cx;
+            float r2 = dx * dx + dy2;
+            if (r_solid2 > 0.0f && r2 <= r_solid2) {
+                g->fb[py * M0_W + px] = blend_pixel(g->fb[py * M0_W + px], color, (uint8_t)a8);
+                continue;
+            }
 
             float d_rect = sdf_rrect(fx, fy, cx, cy, hx, hy, rect_r);
-
-            float rad = sqrtf(dx * dx + dy * dy);
-            float ang = atan2f(dy, dx) - rot_rad;
-            float r_bound = cookie_r + lobe_amp * cosf(flobes * ang);
-            float f = rad - r_bound;
-            float dr_dth = -lobe_amp * flobes * sinf(flobes * ang);
-            float grad = sqrtf(1.0f + (dr_dth * dr_dth) / (rad * rad + 9.0f));
+            float rad = sqrtf(r2);
+            float c_na, s_na;
+            if (fast_8lobe && rad > 1e-4f) {
+                float inv_r = 1.0f / rad;
+                float c1 = dx * inv_r;
+                float s1 = dy * inv_r;
+                float c2 = c1 * c1 - s1 * s1;
+                float s2 = 2.0f * c1 * s1;
+                float c4 = c2 * c2 - s2 * s2;
+                float s4 = 2.0f * c2 * s2;
+                float c8 = c4 * c4 - s4 * s4;
+                float s8 = 2.0f * c4 * s4;
+                c_na = c8 * cr8 + s8 * sr8;
+                s_na = s8 * cr8 - c8 * sr8;
+            } else {
+                float ang = atan2f(dy, dx) - rot_rad;
+                c_na = cosf(flobes * ang);
+                s_na = sinf(flobes * ang);
+            }
+            float f = rad - (cookie_r + lobe_amp * c_na);
+            float dr_dth = -amp_lobes * s_na;
+            float grad = sqrtf(1.0f + (dr_dth * dr_dth) / (r2 + 9.0f));
             float d_cookie = f / grad;
 
             float d = lerpf(d_rect, d_cookie, m);
@@ -477,7 +587,8 @@ void m0_gfx_fill_morph_cookie(m0_gfx *g,
 }
 
 void m0_gfx_fill_line_aa(m0_gfx *g, float x0, float y0, float x1, float y1, float thickness, uint32_t color) {
-    if (thickness <= 0.0f || ((color >> 24) & 0xFFu) == 0) return;
+    uint32_t a8 = (color >> 24) & 0xFFu;
+    if (thickness <= 0.0f || a8 == 0) return;
     float r = thickness * 0.5f;
     float bx0 = (x0 < x1 ? x0 : x1) - r - 1.5f;
     float by0 = (y0 < y1 ? y0 : y1) - r - 1.5f;
@@ -488,36 +599,43 @@ void m0_gfx_fill_line_aa(m0_gfx *g, float x0, float y0, float x1, float y1, floa
     int iy0 = clampi((int)floorf(by0), g->clip_y0, g->clip_y1);
     int ix1 = clampi((int)ceilf(bx1), g->clip_x0, g->clip_x1);
     int iy1 = clampi((int)ceilf(by1), g->clip_y0, g->clip_y1);
+    if (ix0 >= ix1 || iy0 >= iy1) return;
 
     float vx = x1 - x0;
     float vy = y1 - y0;
     float len2 = vx * vx + vy * vy;
+    float inv_len2 = (len2 > 1e-5f) ? (1.0f / len2) : 0.0f;
+    float r_out = r + 0.6f;
+    float r_out2 = r_out * r_out;
+    float r_in = r - 0.5f;
+    float r_in2 = (r_in > 0.0f) ? (r_in * r_in) : -1.0f;
 
     for (int py = iy0; py < iy1; py++) {
         float fy = (float)py + 0.5f;
+        float py_y0 = fy - y0;
+        uint32_t *row = g->fb + py * M0_W;
         for (int px = ix0; px < ix1; px++) {
             float fx = (float)px + 0.5f;
-            float t = (len2 > 1e-5f) ? clampf(((fx - x0) * vx + (fy - y0) * vy) / len2, 0.0f, 1.0f) : 0.0f;
+            float t = (inv_len2 > 0.0f) ? clampf(((fx - x0) * vx + py_y0 * vy) * inv_len2, 0.0f, 1.0f) : 0.0f;
             float dx = fx - (x0 + vx * t);
             float dy = fy - (y0 + vy * t);
-            float d = sqrtf(dx * dx + dy * dy) - r;
-            if (d < 0.6f) {
-                blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+            float d2 = dx * dx + dy * dy;
+            if (d2 >= r_out2) continue;
+            if (d2 <= r_in2) {
+                row[px] = blend_pixel(row[px], color, (uint8_t)a8);
+            } else {
+                float d = sqrtf(d2) - r;
+                if (d < 0.6f) {
+                    blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+                }
             }
         }
     }
 }
 
-static float edge_signed_dist(float px, float py, float ax, float ay, float bx, float by) {
-    float ex = bx - ax;
-    float ey = by - ay;
-    float len = sqrtf(ex * ex + ey * ey);
-    if (len < 1e-5f) return 1e5f;
-    return ((px - ax) * ey - (py - ay) * ex) / len;
-}
-
 void m0_gfx_fill_tri_aa(m0_gfx *g, float x0, float y0, float x1, float y1, float x2, float y2, uint32_t color) {
-    if (((color >> 24) & 0xFFu) == 0) return;
+    uint32_t a8 = (color >> 24) & 0xFFu;
+    if (a8 == 0) return;
     /* Ensure consistent winding (clockwise in screen coords). */
     float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
     if (fabsf(area) < 1e-4f) return;
@@ -526,6 +644,15 @@ void m0_gfx_fill_tri_aa(m0_gfx *g, float x0, float y0, float x1, float y1, float
         x1 = x2; y1 = y2;
         x2 = tx; y2 = ty;
     }
+
+    /* Precompute 3 edge unit normals ONCE (eliminates 3x sqrtf per pixel!) */
+    float e0x = x1 - x0, e0y = y1 - y0, l0 = sqrtf(e0x * e0x + e0y * e0y);
+    float e1x = x2 - x1, e1y = y2 - y1, l1 = sqrtf(e1x * e1x + e1y * e1y);
+    float e2x = x0 - x2, e2y = y0 - y2, l2 = sqrtf(e2x * e2x + e2y * e2y);
+    if (l0 < 1e-5f || l1 < 1e-5f || l2 < 1e-5f) return;
+    float nx0 = e0y / l0, ny0 = -e0x / l0;
+    float nx1 = e1y / l1, ny1 = -e1x / l1;
+    float nx2 = e2y / l2, ny2 = -e2x / l2;
 
     float minx = x0; if (x1 < minx) minx = x1; if (x2 < minx) minx = x2;
     float maxx = x0; if (x1 > maxx) maxx = x1; if (x2 > maxx) maxx = x2;
@@ -539,15 +666,21 @@ void m0_gfx_fill_tri_aa(m0_gfx *g, float x0, float y0, float x1, float y1, float
 
     for (int py = iy0; py < iy1; py++) {
         float fy = (float)py + 0.5f;
+        float row_d0 = (fy - y0) * ny0;
+        float row_d1 = (fy - y1) * ny1;
+        float row_d2 = (fy - y2) * ny2;
+        uint32_t *row = g->fb + py * M0_W;
         for (int px = ix0; px < ix1; px++) {
             float fx = (float)px + 0.5f;
-            float d0 = edge_signed_dist(fx, fy, x0, y0, x1, y1);
-            float d1 = edge_signed_dist(fx, fy, x1, y1, x2, y2);
-            float d2 = edge_signed_dist(fx, fy, x2, y2, x0, y0);
+            float d0 = (fx - x0) * nx0 + row_d0;
+            float d1 = (fx - x1) * nx1 + row_d1;
+            float d2 = (fx - x2) * nx2 + row_d2;
             float d = d0;
             if (d1 > d) d = d1;
             if (d2 > d) d = d2;
-            if (d < 0.6f) {
+            if (d <= -0.5f) {
+                row[px] = blend_pixel(row[px], color, (uint8_t)a8);
+            } else if (d < 0.6f) {
                 blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
             }
         }
@@ -904,13 +1037,14 @@ void m0_gfx_dim_screen(m0_gfx *g, float brightness) {
 }
 
 void m0_gfx_convert_to_rgb565(m0_gfx *g) {
+    const uint32_t *src = g->fb;
+    uint16_t *dst = g->fb565;
     for (int i = 0; i < M0_W * M0_H; i++) {
-        uint32_t c = g->fb[i];
-        uint16_t r = (uint16_t)(((c >> 16) & 0xFFu) >> 3);
-        uint16_t gr = (uint16_t)(((c >> 8) & 0xFFu) >> 2);
-        uint16_t b = (uint16_t)((c & 0xFFu) >> 3);
-        g->fb565[i] = (uint16_t)((r << 11) | (gr << 5) | b);
+        uint32_t c = src[i];
+        dst[i] = (uint16_t)(((c >> 8) & 0xF800u) | ((c >> 5) & 0x07E0u) | ((c >> 3) & 0x001Fu));
     }
+    g->dirty_y0 = 0;
+    g->dirty_y1 = M0_H;
 }
 
 void m0_gfx_dim_and_convert_rgb565(m0_gfx *g, float brightness) {
@@ -920,13 +1054,52 @@ void m0_gfx_dim_and_convert_rgb565(m0_gfx *g, float brightness) {
         return;
     }
     uint32_t scale = (uint32_t)(brightness * 256.0f + 0.5f);
+    uint32_t *fb = g->fb;
+    uint16_t *dst = g->fb565;
     for (int i = 0; i < M0_W * M0_H; i++) {
-        uint32_t c = g->fb[i];
+        uint32_t c = fb[i];
         uint32_t r = (((c >> 16) & 0xFFu) * scale) >> 8;
         uint32_t gr = (((c >> 8) & 0xFFu) * scale) >> 8;
         uint32_t b = ((c & 0xFFu) * scale) >> 8;
-        g->fb[i] = 0xFF000000u | (r << 16) | (gr << 8) | b;
-        g->fb565[i] = (uint16_t)(((r >> 3) << 11) | ((gr >> 2) << 5) | (b >> 3));
+        fb[i] = 0xFF000000u | (r << 16) | (gr << 8) | b;
+        dst[i] = (uint16_t)(((r >> 3) << 11) | ((gr >> 2) << 5) | (b >> 3));
+    }
+    g->dirty_y0 = 0;
+    g->dirty_y1 = M0_H;
+}
+
+void m0_gfx_dim_and_convert_rgb565_rect(m0_gfx *g, int x0, int y0, int x1, int y1, float brightness) {
+    x0 = clampi(x0, 0, M0_W);
+    y0 = clampi(y0, 0, M0_H);
+    x1 = clampi(x1, 0, M0_W);
+    y1 = clampi(y1, 0, M0_H);
+    if (x0 >= x1 || y0 >= y1) return;
+    if (y0 < g->dirty_y0) g->dirty_y0 = y0;
+    if (y1 > g->dirty_y1) g->dirty_y1 = y1;
+    brightness = clampf(brightness, 0.20f, 1.0f);
+    if (brightness >= 0.995f) {
+        for (int py = y0; py < y1; py++) {
+            const uint32_t *src = g->fb + py * M0_W;
+            uint16_t *dst = g->fb565 + py * M0_W;
+            for (int px = x0; px < x1; px++) {
+                uint32_t c = src[px];
+                dst[px] = (uint16_t)(((c >> 8) & 0xF800u) | ((c >> 5) & 0x07E0u) | ((c >> 3) & 0x001Fu));
+            }
+        }
+        return;
+    }
+    uint32_t scale = (uint32_t)(brightness * 256.0f + 0.5f);
+    for (int py = y0; py < y1; py++) {
+        uint32_t *src = g->fb + py * M0_W;
+        uint16_t *dst = g->fb565 + py * M0_W;
+        for (int px = x0; px < x1; px++) {
+            uint32_t c = src[px];
+            uint32_t r = (((c >> 16) & 0xFFu) * scale) >> 8;
+            uint32_t gr = (((c >> 8) & 0xFFu) * scale) >> 8;
+            uint32_t b = ((c & 0xFFu) * scale) >> 8;
+            src[px] = 0xFF000000u | (r << 16) | (gr << 8) | b;
+            dst[px] = (uint16_t)(((r >> 3) << 11) | ((gr >> 2) << 5) | (b >> 3));
+        }
     }
 }
 
@@ -956,39 +1129,77 @@ static uint32_t utf8_next(const char **p) {
     return cp;
 }
 
+static inline uint32_t glyph_hash_key(uint32_t cp, uint16_t px_size, uint8_t weight) {
+    uint32_t h = cp * 2654435761u;
+    h ^= ((uint32_t)px_size * 40503u) ^ ((uint32_t)weight * 2246822519u);
+    h ^= h >> 16;
+    return h & (M0_GLYPH_HT_SIZE - 1u);
+}
+
+static void glyph_ht_rebuild(m0_gfx *g) {
+    memset(g->glyph_ht, 0, sizeof(g->glyph_ht));
+    for (int i = 0; i < M0_GLYPH_CACHE_CAP; i++) {
+        const m0_glyph_slot *s = &g->glyph_cache[i];
+        if (!s->valid) continue;
+        uint32_t b = glyph_hash_key(s->codepoint, s->px_size, s->weight);
+        while (g->glyph_ht[b] != 0) b = (b + 1u) & (M0_GLYPH_HT_SIZE - 1u);
+        g->glyph_ht[b] = (uint16_t)(i + 1);
+    }
+}
+
 static const m0_glyph_bitmap *fetch_glyph(m0_gfx *g, uint32_t cp, int px_size, m0_font_weight weight) {
     g->glyph_clock++;
-    int empty_idx = -1;
-    int lru_idx = 0;
-    uint32_t lru_time = UINT32_MAX;
+    uint16_t px16 = (uint16_t)px_size;
+    uint8_t w8 = (uint8_t)weight;
 
-    for (int i = 0; i < M0_GLYPH_CACHE_CAP; i++) {
-        m0_glyph_slot *slot = &g->glyph_cache[i];
-        if (slot->valid && slot->codepoint == cp && slot->px_size == (uint16_t)px_size && slot->weight == (uint8_t)weight) {
+    /* O(1) open-address hash lookup: avoids scanning 265 KB of glyph bitmaps per character! */
+    uint32_t b = glyph_hash_key(cp, px16, w8);
+    uint16_t ent;
+    while ((ent = g->glyph_ht[b]) != 0) {
+        m0_glyph_slot *slot = &g->glyph_cache[ent - 1u];
+        if (slot->valid && slot->codepoint == cp && slot->px_size == px16 && slot->weight == w8) {
             slot->last_used = g->glyph_clock;
             g->glyph_hits++;
             return &slot->bmp;
         }
-        if (!slot->valid && empty_idx < 0) {
-            empty_idx = i;
-        }
-        if (slot->valid && slot->last_used < lru_time) {
-            lru_time = slot->last_used;
-            lru_idx = i;
-        }
+        b = (b + 1u) & (M0_GLYPH_HT_SIZE - 1u);
     }
 
-    int idx = (empty_idx >= 0) ? empty_idx : lru_idx;
+    int idx;
+    bool evicted = false;
+    if (g->glyph_used < M0_GLYPH_CACHE_CAP) {
+        idx = (int)g->glyph_used;
+    } else {
+        int lru_idx = 0;
+        uint32_t lru_time = UINT32_MAX;
+        for (int i = 0; i < M0_GLYPH_CACHE_CAP; i++) {
+            if (g->glyph_cache[i].last_used < lru_time) {
+                lru_time = g->glyph_cache[i].last_used;
+                lru_idx = i;
+            }
+        }
+        idx = lru_idx;
+        evicted = true;
+    }
+
     m0_glyph_slot *slot = &g->glyph_cache[idx];
     g->glyph_misses++;
-    if (!g->font.rasterize || !g->font.rasterize(g->font.ctx, cp, px_size, weight, &slot->bmp)) {
+    m0_glyph_bitmap tmp_bmp;
+    if (!g->font.rasterize || !g->font.rasterize(g->font.ctx, cp, px_size, weight, &tmp_bmp)) {
         return NULL;
     }
+    if (!evicted) g->glyph_used++;
+    slot->bmp = tmp_bmp;
     slot->codepoint = cp;
-    slot->px_size = (uint16_t)px_size;
-    slot->weight = (uint8_t)weight;
+    slot->px_size = px16;
+    slot->weight = w8;
     slot->valid = 1;
     slot->last_used = g->glyph_clock;
+    if (evicted) {
+        glyph_ht_rebuild(g);
+    } else {
+        g->glyph_ht[b] = (uint16_t)(idx + 1);
+    }
     return &slot->bmp;
 }
 
@@ -1023,17 +1234,35 @@ static void draw_glyph_to_buf(uint32_t *dst,
     int gx0 = pen_x + bmp->bearing_x;
     int gy0 = baseline_y - bmp->bearing_y;
 
-    for (int row = 0; row < bmp->height; row++) {
-        int dy = gy0 + row;
-        if (dy < cy0 || dy >= cy1) continue;
-        for (int col = 0; col < bmp->width; col++) {
-            int dx = gx0 + col;
-            if (dx < cx0 || dx >= cx1) continue;
-            uint32_t ga = bmp->alpha[row * bmp->width + col];
+    int r0 = (gy0 < cy0) ? (cy0 - gy0) : 0;
+    int r1 = (gy0 + bmp->height > cy1) ? (cy1 - gy0) : bmp->height;
+    int c0 = (gx0 < cx0) ? (cx0 - gx0) : 0;
+    int c1 = (gx0 + bmp->width > cx1) ? (cx1 - gx0) : bmp->width;
+    if (r0 >= r1 || c0 >= c1) return;
+
+    uint32_t sr = (color >> 16) & 0xFFu;
+    uint32_t sg = (color >> 8) & 0xFFu;
+    uint32_t sb = color & 0xFFu;
+    uint32_t solid = 0xFF000000u | (color & 0x00FFFFFFu);
+    int bw = bmp->width;
+
+    for (int row = r0; row < r1; row++) {
+        uint32_t *drow = dst + (gy0 + row) * dst_w + gx0;
+        const uint8_t *arow = bmp->alpha + row * bw;
+        for (int col = c0; col < c1; col++) {
+            uint32_t ga = arow[col];
             if (ga == 0) continue;
-            uint32_t a = (ga * col_a + 127u) / 255u;
-            if (a > 0) {
-                dst[dy * dst_w + dx] = blend_pixel(dst[dy * dst_w + dx], color, (uint8_t)a);
+            uint32_t a = (col_a >= 255u) ? ga : m0_div255(ga * col_a);
+            if (a == 0) continue;
+            if (a >= 255u) {
+                drow[col] = solid;
+            } else {
+                uint32_t d = drow[col];
+                uint32_t ia = 255u - a;
+                uint32_t r = m0_div255(sr * a + ((d >> 16) & 0xFFu) * ia);
+                uint32_t gr = m0_div255(sg * a + ((d >> 8) & 0xFFu) * ia);
+                uint32_t b = m0_div255(sb * a + (d & 0xFFu) * ia);
+                drow[col] = 0xFF000000u | (r << 16) | (gr << 8) | b;
             }
         }
     }
@@ -1051,7 +1280,7 @@ void m0_gfx_draw_utf8(m0_gfx *g,
     if (!utf8 || !*utf8 || ((color >> 24) & 0xFFu) == 0) return;
     g->text_draw_calls++;
 
-    uint32_t cps[96];
+    const m0_glyph_bitmap *bmps[96];
     int advs[96];
     int count = 0;
     int total_w = 0;
@@ -1060,7 +1289,7 @@ void m0_gfx_draw_utf8(m0_gfx *g,
     while ((cp = utf8_next(&p)) != 0 && count < 95) {
         const m0_glyph_bitmap *bmp = fetch_glyph(g, cp, px_size, weight);
         int adv = bmp ? bmp->advance_x : px_size / 2;
-        cps[count] = cp;
+        bmps[count] = bmp;
         advs[count] = adv;
         total_w += adv;
         count++;
@@ -1070,10 +1299,11 @@ void m0_gfx_draw_utf8(m0_gfx *g,
     int draw_count = count;
     int draw_w = total_w;
     int ell_w = 0;
+    const m0_glyph_bitmap *ell_bmp = NULL;
 
     if (max_w > 0.0f && (float)total_w > max_w) {
-        const m0_glyph_bitmap *ell = fetch_glyph(g, 0x2026u, px_size, weight);
-        ell_w = ell ? ell->advance_x : px_size;
+        ell_bmp = fetch_glyph(g, 0x2026u, px_size, weight);
+        ell_w = ell_bmp ? ell_bmp->advance_x : px_size;
         draw_w = 0;
         draw_count = 0;
         for (int i = 0; i < count; i++) {
@@ -1096,15 +1326,13 @@ void m0_gfx_draw_utf8(m0_gfx *g,
     int baseline_y = (int)floorf(y_top + (float)px_size * 0.86f + 0.5f);
 
     for (int i = 0; i < draw_count; i++) {
-        const m0_glyph_bitmap *bmp = fetch_glyph(g, cps[i], px_size, weight);
         draw_glyph_to_buf(g->fb, M0_W, M0_H, g->clip_x0, g->clip_y0, g->clip_x1, g->clip_y1,
-                          bmp, pen_x, baseline_y, color);
+                          bmps[i], pen_x, baseline_y, color);
         pen_x += advs[i];
     }
     if (ellipsize) {
-        const m0_glyph_bitmap *ell = fetch_glyph(g, 0x2026u, px_size, weight);
         draw_glyph_to_buf(g->fb, M0_W, M0_H, g->clip_x0, g->clip_y0, g->clip_x1, g->clip_y1,
-                          ell, pen_x, baseline_y, color);
+                          ell_bmp, pen_x, baseline_y, color);
     }
 }
 
@@ -1343,13 +1571,21 @@ void m0_icon_battery_ring(m0_gfx *g,
     int x1 = clampi((int)ceilf(cx + outer), g->clip_x0, g->clip_x1);
     int y1 = clampi((int)ceilf(cy + outer), g->clip_y0, g->clip_y1);
 
+    float r_min = radius - half_t - 0.8f;
+    float r_min2 = (r_min > 0.5f) ? (r_min * r_min) : 0.25f;
+    float r_max = radius + half_t + 0.8f;
+    float r_max2 = r_max * r_max;
+
     for (int py = y0; py < y1; py++) {
         float dy = (float)py + 0.5f - cy;
+        float dy2 = dy * dy;
         for (int px = x0; px < x1; px++) {
             float dx = (float)px + 0.5f - cx;
-            float rad = sqrtf(dx * dx + dy * dy);
+            float r2 = dx * dx + dy2;
+            if (r2 < r_min2 || r2 > r_max2) continue;
+            float rad = sqrtf(r2);
             float dr = fabsf(rad - radius) - half_t;
-            if (dr > 0.8f || rad < 0.5f) continue;
+            if (dr > 0.8f) continue;
 
             /* Clockwise angle starting from 12 o'clock (-pi/2) in [0, 2*pi) */
             float ang = atan2f(dy, dx) + pi * 0.5f;

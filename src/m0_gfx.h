@@ -6,6 +6,7 @@
 #include <stddef.h>
 
 #define M0_GLYPH_CACHE_CAP 256
+#define M0_GLYPH_HT_SIZE   512
 
 typedef enum {
     M0_ALIGN_LEFT = 0,
@@ -26,8 +27,11 @@ typedef struct {
     uint32_t fb[M0_W * M0_H];     /* 240x240 ARGB32 logical framebuffer */
     uint16_t fb565[M0_W * M0_H];  /* 240x240 RGB565 hardware-ready output buffer */
     int clip_x0, clip_y0, clip_x1, clip_y1;
+    int dirty_y0, dirty_y1;       /* vertical row span updated in fb565 this frame */
     m0_font_provider font;
     m0_glyph_slot glyph_cache[M0_GLYPH_CACHE_CAP];
+    uint16_t glyph_ht[M0_GLYPH_HT_SIZE]; /* O(1) open-address index (slot_idx + 1, 0 = empty) */
+    uint16_t glyph_used;
     uint32_t glyph_clock;
     uint32_t glyph_hits;
     uint32_t glyph_misses;
@@ -108,6 +112,7 @@ void m0_gfx_blit_rrect_feathered_x(m0_gfx *g,
 void m0_gfx_dim_screen(m0_gfx *g, float brightness);
 void m0_gfx_convert_to_rgb565(m0_gfx *g);
 void m0_gfx_dim_and_convert_rgb565(m0_gfx *g, float brightness);
+void m0_gfx_dim_and_convert_rgb565_rect(m0_gfx *g, int x0, int y0, int x1, int y1, float brightness);
 
 /* UTF-8 text measurement & rendering (draws directly into g->fb or arbitrary argb target). */
 int m0_gfx_measure_utf8(m0_gfx *g, const char *utf8, int px_size, m0_font_weight weight);
