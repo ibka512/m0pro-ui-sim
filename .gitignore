@@ -1,0 +1,10 @@
+build/
+dist/
+sysroot/
+tf-backup-*/
+__pycache__/
+*.o
+*.log
+*.bin
+*.ubi
+.DS_Store

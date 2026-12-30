@@ -28,12 +28,12 @@
 #define NP_COVER_Y       8.0f
 #define NP_COVER_S       82.0f
 #define NP_COVER_R       18.0f
-#define NP_TITLE_Y       110.5f
-#define NP_TAG_Y         136.0f
-#define NP_TAG_H         22.0f
+#define NP_TITLE_Y       23.5f
+#define NP_TAG_Y         49.0f
+#define NP_TAG_H         24.0f
 #define NP_SCRUB_X0      16.0f
 #define NP_SCRUB_X1      224.0f
-#define NP_SCRUB_Y       162.0f
+#define NP_SCRUB_Y       164.0f
 #define NP_CTRL_CY       209.0f
 
 #define LYR_HDR_H        56.0f
@@ -1714,6 +1714,12 @@ static bool can_edge_back(const m0_ui *ui) {
 
 static void exit_filter(m0_ui *ui);
 static void close_now_playing(m0_ui *ui);
+static float arc_ellipse_x(float y);
+static void set_np_meta_sheet(m0_ui *ui, bool open);
+static void np_track_meta(const m0_ui *ui, int track_idx,
+                          const char **out_artist, const char **out_album,
+                          int *out_artist_id, int *out_album_id,
+                          int *out_artist_cnt, int *out_album_cnt);
 static void set_lyrics_open(m0_ui *ui, bool open);
 static void reader_refresh_all_totals(m0_ui *ui);
 
@@ -2626,6 +2632,7 @@ static void open_now_playing(m0_ui *ui, int track_idx) {
 }
 
 static void close_now_playing(m0_ui *ui) {
+    set_np_meta_sheet(ui, false);
     if (ui->lyrics_spring.target > 0.5f) {
         if (ui->reduced_motion) m0_spring_snap(&ui->lyrics_spring, 0.0f);
         else m0_spring_set_target(&ui->lyrics_spring, 0.0f);
@@ -2640,9 +2647,69 @@ static void close_now_playing(m0_ui *ui) {
     }
 }
 
+static void set_np_meta_sheet(m0_ui *ui, bool open) {
+    ui->np_meta_sheet_open = open;
+    float target = open ? 1.0f : 0.0f;
+    if (ui->reduced_motion) {
+        m0_spring_snap(&ui->np_meta_sheet_spring, target);
+    } else {
+        m0_spring_set_target(&ui->np_meta_sheet_spring, target);
+    }
+}
+
+static void np_track_meta(const m0_ui *ui, int track_idx,
+                          const char **out_artist, const char **out_album,
+                          int *out_artist_id, int *out_album_id,
+                          int *out_artist_cnt, int *out_album_cnt) {
+    *out_artist = "";
+    *out_album = "";
+    *out_artist_id = -1;
+    *out_album_id = -1;
+    *out_artist_cnt = 0;
+    *out_album_cnt = 0;
+    if (track_idx < 0) return;
+    if (!use_demo_catalog(ui)) {
+        const m0_real_catalog *cat = ui->real_catalog;
+        if (cat && track_idx < cat->track_count) {
+            int aid = (int)cat->track_artist[track_idx];
+            int bid = (int)cat->track_album[track_idx];
+            if (aid >= 0 && aid < cat->artist_count) {
+                *out_artist = cat->artist_names[aid] ? cat->artist_names[aid] : "";
+                *out_artist_id = aid;
+                *out_artist_cnt = (int)cat->artist_track_cnt[aid];
+            }
+            if (bid >= 0 && bid < cat->album_count) {
+                *out_album = cat->album_names[bid] ? cat->album_names[bid] : "";
+                *out_album_id = bid;
+                *out_album_cnt = (int)cat->album_track_cnt[bid];
+            }
+        }
+        if (!(*out_artist)[0]) {
+            const char *fallback_a = m0_ui_track_artist(ui, track_idx);
+            *out_artist = fallback_a ? fallback_a : "";
+        }
+        return;
+    }
+#if M0_ENABLE_DEMO_DATA
+    const m0_track *tr = &g_tracks[track_idx % M0_TRACK_COUNT];
+    *out_artist = g_artists[tr->artist_idx].name;
+    *out_album = g_albums[tr->album_idx].title;
+    *out_artist_id = tr->artist_idx;
+    *out_album_id = tr->album_idx;
+    int ac = 0, bc = 0;
+    for (int i = 0; i < M0_TRACK_COUNT; i++) {
+        if (g_tracks[i].artist_idx == tr->artist_idx) ac++;
+        if (g_tracks[i].album_idx == tr->album_idx) bc++;
+    }
+    *out_artist_cnt = ac;
+    *out_album_cnt = bc;
+#endif
+}
+
 static void set_lyrics_open(m0_ui *ui, bool open) {
     float target = open ? 1.0f : 0.0f;
     if (open) {
+        set_np_meta_sheet(ui, false);
         ui->lyrics_manual_timer = 0.0f;
         float ly = (float)current_lyric_index(ui) * LYR_LINE_H;
         m0_spring_snap(&ui->lyrics_scroll_spring, ly);
@@ -2762,13 +2829,18 @@ static void handle_wheel_step(m0_ui *ui, int step) {
     if (count <= 0) return;
     int dir = (step > 0) ? 1 : -1;
 
-    /* iPod-style wheel acceleration: consecutive same-direction ticks within real time */
-    int burst = 1;
+    /* 5-gear iPod-style wheel acceleration: 1 -> 2 -> 4 -> 8 -> 16 tracks/tick; reset after 0.18s or reversal */
     float gap = ui->sim_time - ui->wheel_last_time;
-    if (ui->wheel_last_time >= 0.0f && ui->wheel_last_dir == dir && gap > 0.0005f) {
-        if (gap < 0.085f) burst = 3;
-        else if (gap < 0.145f) burst = 2;
+    if (ui->wheel_last_time >= 0.0f && ui->wheel_last_dir == dir && gap > 0.0005f && gap < 0.18f) {
+        if (gap < 0.115f) {
+            if (ui->wheel_burst_gear < 4) ui->wheel_burst_gear++;
+        } else {
+            ui->wheel_burst_gear = 1;
+        }
+    } else {
+        ui->wheel_burst_gear = 0;
     }
+    int burst = 1 << ui->wheel_burst_gear;
     ui->wheel_last_time = ui->sim_time;
     ui->wheel_last_dir = dir;
 
@@ -2901,6 +2973,8 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->sim_time = 0.0f;
     ui->wheel_last_time = -1.0f;
     ui->wheel_last_dir = 0;
+    ui->wheel_burst_gear = 0;
+    ui->np_meta_sheet_open = false;
     ui->index_letter[0] = '\0';
     ui->index_hud_timer = 0.0f;
     ui->list_hold_timer = 0.0f;
@@ -2937,6 +3011,7 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     m0_spring_init(&ui->swipe_spring, 0.0f, 380.0f, 37.8f);
     m0_spring_init_preset(&ui->qs_spring,            0.0f, M0_SPRING_SPATIAL_DEFAULT);
     m0_spring_init_preset(&ui->queue_spring,         0.0f, M0_SPRING_SPATIAL_DEFAULT);
+    m0_spring_init_preset(&ui->np_meta_sheet_spring, 0.0f, M0_SPRING_SPATIAL_FAST);
     m0_spring_init_preset(&ui->settings_spring,      0.0f, M0_SPRING_SPATIAL_DEFAULT);
     m0_spring_init_preset(&ui->index_hud_spring,     0.0f, M0_SPRING_EFFECTS_FAST);
     m0_spring_init_preset(&ui->play_morph_spring,    1.0f, M0_SPRING_SPATIAL_FAST);
@@ -3161,6 +3236,8 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     ui->settings_page = M0_SET_PREFS;
                 } else if (ui->settings_page == M0_SET_ROOT) {
                     close_settings(ui);
+                } else if (ui->np_meta_sheet_open) {
+                    set_np_meta_sheet(ui, false);
                 } else if (ui->queue_open) {
                     set_queue_open(ui, false);
                 } else if (ui->lyrics_spring.target > 0.5f) {
@@ -3468,6 +3545,29 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     int idx = (int)((ev->x - 10.0f) / 55.5f);
                     if (idx >= 0 && idx < 4) ui->wheel_tpl_action = (m0_wheel_shortcut)idx;
                 }
+            }
+            return;
+        }
+
+        /* 1b. Scheme A Now Playing Artist/Album jump bottom sheet active */
+        if (ui->np_meta_sheet_open && ui->np_meta_sheet_spring.value > 0.35f) {
+            if (ev->y < 92.0f) {
+                set_np_meta_sheet(ui, false);
+                return;
+            }
+            const char *aname, *bname;
+            int aid, bid, acnt, bcnt;
+            np_track_meta(ui, ui->active_track, &aname, &bname, &aid, &bid, &acnt, &bcnt);
+            if (ev->x >= 12.0f && ev->x <= 228.0f && ev->y >= 128.0f && ev->y <= 176.0f && aid >= 0) {
+                set_np_meta_sheet(ui, false);
+                enter_filter(ui, M0_FILTER_ARTIST, aid, true);
+                close_now_playing(ui);
+            } else if (ev->x >= 12.0f && ev->x <= 228.0f && ev->y >= 184.0f && ev->y <= 232.0f && bid >= 0) {
+                set_np_meta_sheet(ui, false);
+                enter_filter(ui, M0_FILTER_ALBUM, bid, true);
+                close_now_playing(ui);
+            } else {
+                set_np_meta_sheet(ui, false);
             }
             return;
         }
@@ -3838,11 +3938,16 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 ui->edge_back_dx = 0.0f;
                 break;
             case M0_GEST_PENDING_LIST: {
-                int row = wheel_hit_row(ui, ev->y);
-                if (row >= 0) {
-                    ui->list_cursor = row;
-                    m0_spring_snap(&ui->wheel_scroll_spring, (float)row);
-                    activate_list_row(ui, row);
+                /* Tapping the left displayed preview cover plays the highlighted item, NOT the row at ev->y! */
+                if (ev->x < arc_ellipse_x(ev->y)) {
+                    activate_list_row(ui, ui->list_cursor);
+                } else {
+                    int row = wheel_hit_row(ui, ev->y);
+                    if (row >= 0) {
+                        ui->list_cursor = row;
+                        m0_spring_snap(&ui->wheel_scroll_spring, (float)row);
+                        activate_list_row(ui, row);
+                    }
                 }
                 break;
             }
@@ -3905,24 +4010,18 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     set_playing(ui, !ui->playing);
                 } else if (btn == 3) {
                     toggle_favorite(ui, ui->active_track);
-                } else if (ev->y >= 24.0f && ev->y <= 106.0f) {
-                    /* Tap upper open full-bleed cover zone -> continuous transition into Synced Lyrics */
-                    set_lyrics_open(ui, true);
-                } else if (ev->y >= NP_TAG_Y - 2.0f && ev->y <= NP_TAG_Y + NP_TAG_H + 2.0f &&
-                           ev->x >= 32.0f && ev->x <= 208.0f) {
-#if M0_ENABLE_DEMO_DATA
-                    if (use_demo_catalog(ui)) {
-                        const m0_track *tr = &g_tracks[ui->active_track % M0_TRACK_COUNT];
-                        /* Tap Artist · Album pill -> left half filters Artist, right half filters Album */
-                        if (ev->x < 120.0f) {
-                            enter_filter(ui, M0_FILTER_ARTIST, tr->artist_idx, true);
-                        } else {
-                            enter_filter(ui, M0_FILTER_ALBUM, tr->album_idx, true);
-                        }
-                        close_now_playing(ui);
+                } else if (ev->y >= NP_TAG_Y - 2.0f && ev->y <= NP_TAG_Y + NP_TAG_H + 3.0f &&
+                           ev->x >= 10.0f && ev->x <= 230.0f) {
+                    const char *aname, *bname;
+                    int aid, bid, acnt, bcnt;
+                    np_track_meta(ui, ui->active_track, &aname, &bname, &aid, &bid, &acnt, &bcnt);
+                    if (aid >= 0 || bid >= 0) {
+                        set_np_meta_sheet(ui, true);
                     }
-#endif
-                } else if (ev->y < 24.0f && fabsf(dy) < 6.0f) {
+                } else if (ev->y >= 74.0f && ev->y <= 150.0f) {
+                    /* Tap wide open middle cover zone -> continuous transition into Synced Lyrics */
+                    set_lyrics_open(ui, true);
+                } else if (ev->y < 23.0f && fabsf(dy) < 6.0f) {
                     close_now_playing(ui);
                 } else {
                     m0_spring_set_target(&ui->trans_spring, (ui->trans_spring.value >= 0.5f) ? 1.0f : 0.0f);
@@ -4167,7 +4266,7 @@ void m0_ui_update(m0_ui *ui, float dt) {
     if (!ui->screen_locked && ui->gest == M0_GEST_PENDING_LIST && !ui->onthego_open) {
         ui->list_hold_timer += dt;
         if (ui->list_hold_timer >= 0.45f) {
-            int row = wheel_hit_row(ui, ui->down_y);
+            int row = (ui->down_x < arc_ellipse_x(ui->down_y)) ? ui->list_cursor : wheel_hit_row(ui, ui->down_y);
             if (row >= 0) {
                 open_onthego_menu(ui, row);
                 ui->gest = M0_GEST_NONE;
@@ -4356,6 +4455,7 @@ void m0_ui_update(m0_ui *ui, float dt) {
     m0_spring_step(&ui->swipe_spring, dt);
     m0_spring_step(&ui->qs_spring, dt);
     m0_spring_step(&ui->queue_spring, dt);
+    m0_spring_step(&ui->np_meta_sheet_spring, dt);
     m0_spring_step(&ui->settings_spring, dt);
     m0_spring_step(&ui->index_hud_spring, dt);
     m0_spring_step(&ui->play_morph_spring, dt);
@@ -4590,7 +4690,7 @@ static void render_library_header(m0_ui *ui, float alpha) {
 #define M0_ARC_RX   142.0f
 #define M0_ARC_RY   190.0f
 
-static inline float arc_ellipse_x(float y) {
+static float arc_ellipse_x(float y) {
     float dy = (y - M0_ARC_CY) / M0_ARC_RY;
     float t = 1.0f - dy * dy;
     return (t > 0.0f) ? (M0_ARC_CX - M0_ARC_RX * sqrtf(t)) : M0_ARC_CX;
@@ -4614,6 +4714,33 @@ static inline uint32_t blend_px_u8(uint32_t dst, uint32_t src, uint32_t a8) {
 
 static void draw_scheme_e_overlay(m0_gfx *g, const m0_theme *th, float alpha, float shift_x) {
     if (alpha <= 0.005f || shift_x >= (float)M0_W) return;
+
+    /* Precomputed 240-row ellipse LUT (zero sqrtf per frame, ~2.2 KB static .bss). */
+    static bool s_lut_ready = false;
+    static float s_edge_x0[M0_H];
+    static float s_sd_scale[M0_H];
+    static int s_pad[M0_H];
+    static uint8_t s_valid[M0_H];
+    if (!s_lut_ready) {
+        for (int y = 0; y < M0_H; y++) {
+            float yf = (float)y + 0.5f;
+            float dy = (yf - M0_ARC_CY) / M0_ARC_RY;
+            float t = 1.0f - dy * dy;
+            if (t <= 0.0f) { s_valid[y] = 0; continue; }
+            float sq = sqrtf(t);
+            s_edge_x0[y] = M0_ARC_CX - M0_ARC_RX * sq;
+            float nx = -sq;
+            float gx = 2.0f * nx / M0_ARC_RX;
+            float gy = 2.0f * dy / M0_ARC_RY;
+            float sd_scale = (2.0f * (-nx) / M0_ARC_RX) / sqrtf(gx * gx + gy * gy);
+            if (sd_scale < 0.15f) sd_scale = 0.15f;
+            s_sd_scale[y] = sd_scale;
+            s_pad[y] = (int)ceilf(2.0f / sd_scale) + 1;
+            s_valid[y] = 1;
+        }
+        s_lut_ready = true;
+    }
+
     uint32_t arc_col = ui_blend_rgb(th->surface, th->primary_container, 0.58f);
     uint32_t edge_col = th->primary;
     uint32_t ar = (arc_col >> 16) & 0xFFu;
@@ -4627,22 +4754,13 @@ static void draw_scheme_e_overlay(m0_gfx *g, const m0_theme *th, float alpha, fl
     uint32_t eb = ab * fill_a8 + 127u;
 
     for (int y = 0; y < M0_H; y++) {
-        float yf = (float)y + 0.5f;
-        float dy = (yf - M0_ARC_CY) / M0_ARC_RY;
-        float t = 1.0f - dy * dy;
-        if (t <= 0.0f) continue;
-        float sq = sqrtf(t);
-        float edge_x = M0_ARC_CX + shift_x - M0_ARC_RX * sq;
+        if (!s_valid[y]) continue;
+        float edge_x = s_edge_x0[y] + shift_x;
         if (edge_x >= (float)M0_W + 2.0f) continue;
-        float nx = -sq;
-        float gx = 2.0f * nx / M0_ARC_RX;
-        float gy = 2.0f * dy / M0_ARC_RY;
-        float inv_gnorm = 1.0f / sqrtf(gx * gx + gy * gy);
-        float sd_scale = (2.0f * (-nx) / M0_ARC_RX) * inv_gnorm;
-        if (sd_scale < 0.15f) sd_scale = 0.15f;
-
-        int x_start = (int)floorf(edge_x - 2.0f / sd_scale) - 1;
-        int x_solid = (int)ceilf(edge_x + 2.0f / sd_scale) + 1;
+        float sd_scale = s_sd_scale[y];
+        int pad = s_pad[y];
+        int x_start = (int)floorf(edge_x) - pad;
+        int x_solid = (int)ceilf(edge_x) + pad;
         if (x_start < 0) x_start = 0;
         if (x_solid > M0_W) x_solid = M0_W;
         uint32_t *row_px = g->fb + y * M0_W;
@@ -5027,7 +5145,7 @@ static void compute_morph_geom(float row_y,
                        ? lerpf(base_ty, under_cover_y, drop_blend)
                        : base_ty;
     float title_y = lerpf(raw_ty, NP_TITLE_Y, smoothstepf(0.76f, 1.0f, t));
-    float sub_y = title_y + lerpf(22.0f, (NP_TAG_Y + 3.0f) - NP_TITLE_Y, t);
+    float sub_y = title_y + lerpf(22.0f, NP_TAG_Y - NP_TITLE_Y, t);
 
     float row_title_cx = 64.0f + (float)title_w_list * 0.5f;
     float row_sub_cx = 64.0f + (float)sub_w_list * 0.5f;
@@ -5223,17 +5341,15 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
 
     int tr_dur = track_duration_sec(ui, ui->active_track);
     const char *cur_title = m0_ui_track_title(ui, ui->active_track);
-    char tag_text[64];
-    if (!use_demo_catalog(ui)) {
-        snprintf(tag_text, sizeof(tag_text), "%s", m0_ui_track_artist(ui, ui->active_track));
+    const char *cur_artist_meta = "", *cur_album_meta = "";
+    int cur_aid = -1, cur_bid = -1, cur_acnt = 0, cur_bcnt = 0;
+    np_track_meta(ui, ui->active_track, &cur_artist_meta, &cur_album_meta,
+                  &cur_aid, &cur_bid, &cur_acnt, &cur_bcnt);
+    char tag_text[128];
+    if (cur_artist_meta[0] && cur_album_meta[0]) {
+        snprintf(tag_text, sizeof(tag_text), "%s · %s", cur_artist_meta, cur_album_meta);
     } else {
-#if M0_ENABLE_DEMO_DATA
-        const m0_track *tr = &g_tracks[ui->active_track % M0_TRACK_COUNT];
-        snprintf(tag_text, sizeof(tag_text), "%s · %s",
-                 g_artists[tr->artist_idx].name, g_albums[tr->album_idx].title);
-#else
-        tag_text[0] = '\0';
-#endif
+        snprintf(tag_text, sizeof(tag_text), "%s", cur_artist_meta[0] ? cur_artist_meta : cur_album_meta);
     }
 
     int title_w_list = m0_gfx_measure_utf8(g, cur_title, 20, M0_WEIGHT_SEMIBOLD);
@@ -5304,13 +5420,19 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
         m0_gfx_fill_vfade(g, 0.0f, 0.0f, (float)M0_W, 44.0f, 0xFF000000u, 0.46f * np_vis, 0.0f);
     }
 
-    /* Bottom velvety tinted scrim slides UP together with title & controls (stays hidden during Stage 1) */
+    /* Top velvety tinted scrim protects white title/artist even on bright/white covers;
+     * lower bottom scrim leaves center album art wide open! */
     float scrim_a = e2 * np_vis;
     if (scrim_a > 0.01f) {
-        m0_gfx_fill_vfade(g, 0.0f, 66.0f + np_slide_y, (float)M0_W, 64.0f,
-                          th->surface, 0.0f, 0.76f * scrim_a);
-        m0_gfx_fill_vfade(g, 0.0f, 130.0f + np_slide_y, (float)M0_W, 110.0f,
-                          th->surface, 0.76f * scrim_a, 0.96f * scrim_a);
+        float top_drop = ui->reduced_motion ? 0.0f : -(1.0f - e2) * 32.0f;
+        m0_gfx_fill_vfade(g, 0.0f, top_drop, (float)M0_W, 58.0f,
+                          th->surface, 0.84f * scrim_a, 0.56f * scrim_a);
+        m0_gfx_fill_vfade(g, 0.0f, 58.0f + top_drop, (float)M0_W, 42.0f,
+                          th->surface, 0.56f * scrim_a, 0.0f);
+        m0_gfx_fill_vfade(g, 0.0f, 134.0f + np_slide_y, (float)M0_W, 42.0f,
+                          th->surface, 0.0f, 0.68f * scrim_a);
+        m0_gfx_fill_vfade(g, 0.0f, 176.0f + np_slide_y, (float)M0_W, 64.0f,
+                          th->surface, 0.68f * scrim_a, 0.94f * scrim_a);
     }
 
     /* Render Synced Lyrics content layer underneath the morphing mini-cover */
@@ -5336,12 +5458,13 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
                                  lx, ly, ls, ls, lr, 1.0f, false);
     }
 
-    /* Stage 2: Track Title & Artist (locked 1:1 to cover carousel swipe; identical artist stays stationary) */
+    /* Stage 2: Top Track Title & Artist·Album (center cover stays completely open for art & Lyrics tap) */
     if (np_vis > 0.01f && e2 > 0.01f) {
-        float ty = title_y + np_slide_y;
-        float sy = sub_y + np_slide_y;
+        float top_off = ui->reduced_motion ? 0.0f : -(1.0f - e2) * 32.0f;
+        float ty = (trans_t > 0.85f ? NP_TITLE_Y : title_y) + top_off;
+        float sy = (trans_t > 0.85f ? NP_TAG_Y : sub_y) + top_off;
         float base_a = np_vis * e2;
-        uint32_t sub_col = m0_color_lerp_oklab(th->on_surface_variant, th->on_surface, 0.25f);
+        uint32_t sub_col = ui_blend_rgb(th->on_surface_variant, th->on_surface, 0.36f);
 
         if (carousel_active && other_idx >= 0) {
             const char *other_title = m0_ui_track_title(ui, other_idx);
@@ -5349,17 +5472,14 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
             const char *other_artist = m0_ui_track_artist(ui, other_idx);
             bool same_artist = (cur_artist && other_artist && cur_artist[0] &&
                                 strcmp(cur_artist, other_artist) == 0);
-            char other_tag[64];
-            if (!use_demo_catalog(ui)) {
-                snprintf(other_tag, sizeof(other_tag), "%s", other_artist ? other_artist : "");
+            const char *oth_a = "", *oth_b = "";
+            int oaid = -1, obid = -1, oac = 0, obc = 0;
+            np_track_meta(ui, other_idx, &oth_a, &oth_b, &oaid, &obid, &oac, &obc);
+            char other_tag[128];
+            if (oth_a[0] && oth_b[0]) {
+                snprintf(other_tag, sizeof(other_tag), "%s · %s", oth_a, oth_b);
             } else {
-#if M0_ENABLE_DEMO_DATA
-                const m0_track *otr = &g_tracks[other_idx % M0_TRACK_COUNT];
-                snprintf(other_tag, sizeof(other_tag), "%s · %s",
-                         g_artists[otr->artist_idx].name, g_albums[otr->album_idx].title);
-#else
-                other_tag[0] = '\0';
-#endif
+                snprintf(other_tag, sizeof(other_tag), "%s", oth_a[0] ? oth_a : oth_b);
             }
 
             if (ui->reduced_motion) {
@@ -5367,59 +5487,79 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
                 float a_cur = base_a * (1.0f - p_sw);
                 float a_oth = base_a * p_sw;
                 m0_gfx_draw_utf8(g, 120.0f, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
-                                 with_alpha(0xFF000000u, 0.40f * a_cur), M0_ALIGN_CENTER);
+                                 with_alpha(0xFF000000u, 0.44f * a_cur), M0_ALIGN_CENTER);
                 m0_gfx_draw_utf8(g, 120.0f, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
                                  with_alpha(th->on_surface, a_cur), M0_ALIGN_CENTER);
                 m0_gfx_draw_utf8(g, 120.0f, ty + 1.0f, 218.0f, other_title, 20, M0_WEIGHT_SEMIBOLD,
-                                 with_alpha(0xFF000000u, 0.40f * a_oth), M0_ALIGN_CENTER);
+                                 with_alpha(0xFF000000u, 0.44f * a_oth), M0_ALIGN_CENTER);
                 m0_gfx_draw_utf8(g, 120.0f, ty, 218.0f, other_title, 20, M0_WEIGHT_SEMIBOLD,
                                  with_alpha(th->on_surface, a_oth), M0_ALIGN_CENTER);
                 if (same_artist) {
-                    m0_gfx_draw_utf8(g, 120.0f, sy - 3.0f, 210.0f, cur_artist, 14, M0_WEIGHT_REGULAR,
-                                     with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+                    m0_gfx_draw_utf8(g, 120.0f, sy, 198.0f, cur_artist, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.94f * base_a), M0_ALIGN_CENTER);
                 } else {
-                    m0_gfx_draw_utf8(g, 120.0f, sy - 3.0f, 210.0f, tag_text, 14, M0_WEIGHT_REGULAR,
-                                     with_alpha(sub_col, 0.92f * a_cur), M0_ALIGN_CENTER);
-                    m0_gfx_draw_utf8(g, 120.0f, sy - 3.0f, 210.0f, other_tag, 14, M0_WEIGHT_REGULAR,
-                                     with_alpha(sub_col, 0.92f * a_oth), M0_ALIGN_CENTER);
+                    m0_gfx_draw_utf8(g, 120.0f, sy, 198.0f, tag_text, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.94f * a_cur), M0_ALIGN_CENTER);
+                    m0_gfx_draw_utf8(g, 120.0f, sy, 198.0f, other_tag, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.94f * a_oth), M0_ALIGN_CENTER);
                 }
             } else {
                 float cx_cur = 120.0f + sx;
                 float cx_oth = 120.0f + other_x;
                 m0_gfx_draw_utf8(g, cx_cur, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
-                                 with_alpha(0xFF000000u, 0.42f * base_a), M0_ALIGN_CENTER);
+                                 with_alpha(0xFF000000u, 0.46f * base_a), M0_ALIGN_CENTER);
                 m0_gfx_draw_utf8(g, cx_cur, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
                                  with_alpha(th->on_surface, base_a), M0_ALIGN_CENTER);
                 m0_gfx_draw_utf8(g, cx_oth, ty + 1.0f, 218.0f, other_title, 20, M0_WEIGHT_SEMIBOLD,
-                                 with_alpha(0xFF000000u, 0.42f * base_a), M0_ALIGN_CENTER);
+                                 with_alpha(0xFF000000u, 0.46f * base_a), M0_ALIGN_CENTER);
                 m0_gfx_draw_utf8(g, cx_oth, ty, 218.0f, other_title, 20, M0_WEIGHT_SEMIBOLD,
                                  with_alpha(th->on_surface, base_a), M0_ALIGN_CENTER);
 
                 if (same_artist) {
                     /* Same artist: stay anchored rock-solid at center */
-                    m0_gfx_draw_utf8(g, 120.0f, sy - 3.0f, 210.0f, cur_artist, 14, M0_WEIGHT_REGULAR,
-                                     with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+                    m0_gfx_draw_utf8(g, 120.0f, sy, 198.0f, cur_artist, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.94f * base_a), M0_ALIGN_CENTER);
                 } else {
-                    m0_gfx_draw_utf8(g, cx_cur, sy - 3.0f, 210.0f, tag_text, 14, M0_WEIGHT_REGULAR,
-                                     with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
-                    m0_gfx_draw_utf8(g, cx_oth, sy - 3.0f, 210.0f, other_tag, 14, M0_WEIGHT_REGULAR,
-                                     with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+                    m0_gfx_draw_utf8(g, cx_cur, sy, 198.0f, tag_text, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.94f * base_a), M0_ALIGN_CENTER);
+                    m0_gfx_draw_utf8(g, cx_oth, sy, 198.0f, other_tag, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.94f * base_a), M0_ALIGN_CENTER);
                 }
             }
         } else {
             if (trans_t > 0.90f && lyr_t < 0.05f) {
                 draw_marquee_utf8(g, 11.0f, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
-                                  with_alpha(0xFF000000u, 0.45f * base_a), ui->marquee_phase, true);
+                                  with_alpha(0xFF000000u, 0.46f * base_a), ui->marquee_phase, true);
                 draw_marquee_utf8(g, 11.0f, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
                                   with_alpha(th->on_surface, base_a), ui->marquee_phase, true);
             } else {
                 m0_gfx_draw_utf8(g, title_cx, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
-                                 with_alpha(0xFF000000u, 0.35f * base_a), M0_ALIGN_CENTER);
+                                 with_alpha(0xFF000000u, 0.38f * base_a), M0_ALIGN_CENTER);
                 m0_gfx_draw_utf8(g, title_cx, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
                                  with_alpha(th->on_surface, base_a), M0_ALIGN_CENTER);
             }
-            m0_gfx_draw_utf8(g, sub_cx, sy - 3.0f, 210.0f, tag_text, 14, M0_WEIGHT_REGULAR,
-                             with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+            /* Scheme A: single clean line `Artist · Album` + subtle chevron; auto-marquees when long */
+            bool can_jump = (cur_aid >= 0 || cur_bid >= 0);
+            float max_sub_w = can_jump ? 190.0f : 210.0f;
+            int sw = m0_gfx_measure_utf8(g, tag_text, 14, M0_WEIGHT_REGULAR);
+            float draw_sw = ((float)sw < max_sub_w) ? (float)sw : max_sub_w;
+            float sx_cx = can_jump ? 115.0f : sub_cx;
+            if (trans_t > 0.90f && lyr_t < 0.05f && (float)sw > max_sub_w) {
+                float sx0 = sx_cx - max_sub_w * 0.5f;
+                draw_marquee_utf8(g, sx0, sy + 1.0f, max_sub_w, tag_text, 14, M0_WEIGHT_REGULAR,
+                                  with_alpha(0xFF000000u, 0.42f * base_a), ui->marquee_phase, false);
+                draw_marquee_utf8(g, sx0, sy, max_sub_w, tag_text, 14, M0_WEIGHT_REGULAR,
+                                  with_alpha(sub_col, 0.96f * base_a), ui->marquee_phase, false);
+            } else {
+                m0_gfx_draw_utf8(g, sx_cx, sy + 1.0f, max_sub_w, tag_text, 14, M0_WEIGHT_REGULAR,
+                                 with_alpha(0xFF000000u, 0.42f * base_a), M0_ALIGN_CENTER);
+                m0_gfx_draw_utf8(g, sx_cx, sy, max_sub_w, tag_text, 14, M0_WEIGHT_REGULAR,
+                                 with_alpha(sub_col, 0.96f * base_a), M0_ALIGN_CENTER);
+            }
+            if (can_jump) {
+                m0_icon_chevron_right(g, sx_cx + draw_sw * 0.5f + 7.5f, sy + 8.5f, 8.0f,
+                                      with_alpha(th->primary, 0.90f * base_a));
+            }
         }
     }
 
@@ -5523,6 +5663,65 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
             m0_icon_play(g, 120.0f, cy, 17.5f, with_alpha(play_fg, btn_ease));
         }
     }
+}
+
+static void render_np_meta_sheet(m0_ui *ui, float raw_t) {
+    if (raw_t <= 0.005f) return;
+    m0_gfx *g = &ui->gfx;
+    const m0_theme *th = &ui->theme_cur;
+    float t = clampf(raw_t, 0.0f, 1.0f);
+    float off_y = ui->reduced_motion ? 0.0f : (1.0f - t) * 150.0f;
+
+    const char *artist = "", *album = "";
+    int aid = -1, bid = -1, acnt = 0, bcnt = 0;
+    np_track_meta(ui, ui->active_track, &artist, &album, &aid, &bid, &acnt, &bcnt);
+
+    m0_gfx_fill_rrect(g, 0.0f, 0.0f, M0_W, M0_H, 0.0f, with_alpha(0xFF000000u, 0.62f * t));
+
+    float sy = 92.0f + off_y;
+    uint32_t sheet_bg = ui_blend_rgb(th->surface, 0xFF0C0E12u, 0.42f);
+    m0_gfx_fill_rrect_corners(g, 0.0f, sy, M0_W, M0_H - 92.0f + 16.0f,
+                              18.0f, 18.0f, 0.0f, 0.0f, with_alpha(sheet_bg, 0.98f * t));
+    m0_gfx_fill_rrect(g, 106.0f, sy + 6.0f, 28.0f, 3.0f, 1.5f, with_alpha(0xFFFFFFFFu, 0.30f * t));
+
+    m0_gfx_draw_utf8(g, 14.0f, sy + 14.0f, 110.0f, "跳转到", 13, M0_WEIGHT_MEDIUM,
+                     with_alpha(th->on_surface_variant, t), M0_ALIGN_LEFT);
+    m0_gfx_draw_utf8(g, 226.0f, sy + 14.0f, 92.0f, "点空白关闭", 12, M0_WEIGHT_REGULAR,
+                     with_alpha(th->on_surface_variant, 0.72f * t), M0_ALIGN_RIGHT);
+
+    /* Card 1: Artist */
+    float c1y = sy + 36.0f;
+    m0_gfx_fill_rrect(g, 12.0f, c1y, 216.0f, 48.0f, 14.0f, with_alpha(th->surface_high, t));
+    m0_gfx_fill_circle(g, 36.0f, c1y + 24.0f, 15.0f, with_alpha(th->primary_container, 0.95f * t));
+    m0_gfx_fill_circle(g, 36.0f, c1y + 20.4f, 3.3f, with_alpha(th->primary, t));
+    m0_gfx_fill_rrect_corners(g, 30.0f, c1y + 25.4f, 12.0f, 5.4f, 5.0f, 5.0f, 2.0f, 2.0f,
+                              with_alpha(th->primary, t));
+    char sub1[64];
+    if (acnt > 0) snprintf(sub1, sizeof(sub1), "查看歌手全部歌曲 · %d 首", acnt);
+    else snprintf(sub1, sizeof(sub1), "%s", aid >= 0 ? "查看歌手全部歌曲" : "无歌手信息");
+    m0_gfx_draw_utf8(g, 58.0f, c1y + 6.0f, 146.0f, artist[0] ? artist : "未知音乐人",
+                     16, M0_WEIGHT_SEMIBOLD, with_alpha(th->on_surface, (aid >= 0 ? 1.0f : 0.45f) * t), M0_ALIGN_LEFT);
+    m0_gfx_draw_utf8(g, 58.0f, c1y + 27.0f, 146.0f, sub1, 12, M0_WEIGHT_REGULAR,
+                     with_alpha(th->on_surface_variant, t), M0_ALIGN_LEFT);
+    m0_icon_chevron_right(g, 214.0f, c1y + 24.0f, 10.5f,
+                          with_alpha(th->on_surface_variant, (aid >= 0 ? 0.85f : 0.25f) * t));
+
+    /* Card 2: Album */
+    float c2y = c1y + 56.0f;
+    m0_gfx_fill_rrect(g, 12.0f, c2y, 216.0f, 48.0f, 14.0f, with_alpha(th->surface_high, t));
+    m0_gfx_fill_circle(g, 36.0f, c2y + 24.0f, 15.0f, with_alpha(th->secondary_container, 0.95f * t));
+    m0_gfx_fill_circle(g, 36.0f, c2y + 24.0f, 6.8f, with_alpha(th->primary, t));
+    m0_gfx_fill_circle(g, 36.0f, c2y + 24.0f, 2.4f, with_alpha(th->secondary_container, t));
+    m0_gfx_fill_circle(g, 36.0f, c2y + 24.0f, 0.9f, with_alpha(th->primary, t));
+    char sub2[64];
+    if (bcnt > 0) snprintf(sub2, sizeof(sub2), "查看这张专辑 · %d 首", bcnt);
+    else snprintf(sub2, sizeof(sub2), "%s", bid >= 0 ? "查看这张专辑" : "无专辑信息");
+    m0_gfx_draw_utf8(g, 58.0f, c2y + 6.0f, 146.0f, album[0] ? album : "未知专辑",
+                     16, M0_WEIGHT_SEMIBOLD, with_alpha(th->on_surface, (bid >= 0 ? 1.0f : 0.45f) * t), M0_ALIGN_LEFT);
+    m0_gfx_draw_utf8(g, 58.0f, c2y + 27.0f, 146.0f, sub2, 12, M0_WEIGHT_REGULAR,
+                     with_alpha(th->on_surface_variant, t), M0_ALIGN_LEFT);
+    m0_icon_chevron_right(g, 214.0f, c2y + 24.0f, 10.5f,
+                          with_alpha(th->on_surface_variant, (bid >= 0 ? 0.85f : 0.25f) * t));
 }
 
 static void render_quick_settings(m0_ui *ui, float qs_raw) {
@@ -6857,7 +7056,7 @@ bool m0_ui_needs_redraw(const m0_ui *ui) {
         return true;
     }
     if (ui->trans_spring.active || ui->swipe_spring.active || ui->qs_spring.active ||
-        ui->queue_spring.active || ui->settings_spring.active || ui->index_hud_spring.active ||
+        ui->queue_spring.active || ui->np_meta_sheet_spring.active || ui->settings_spring.active || ui->index_hud_spring.active ||
         ui->play_morph_spring.active || ui->tab_pill_spring.active || ui->lyrics_spring.active ||
         ui->lyrics_scroll_spring.active || ui->wheel_scroll_spring.active ||
         ui->reader_chap_spring.active || ui->settings_wheel_spring.active ||
@@ -6888,6 +7087,7 @@ void m0_ui_render(m0_ui *ui) {
     render_list_background(ui, trans_t);
     render_alphabet_jump_hud(ui, ui->index_hud_spring.value);
     render_now_playing_and_morph(ui, trans_raw);
+    render_np_meta_sheet(ui, ui->np_meta_sheet_spring.value);
     render_quick_settings(ui, ui->qs_spring.value);
     render_settings_hub(ui, ui->settings_spring.value);
     render_queue_sheet(ui, ui->queue_spring.value);
@@ -6899,8 +7099,7 @@ void m0_ui_render(m0_ui *ui) {
     render_volume_hud(ui, clampf(ui->vol_spring.value, 0.0f, 1.0f));
     render_toast(ui);
 
-    m0_gfx_dim_screen(g, ui->brightness);
-    m0_gfx_convert_to_rgb565(g);
+    m0_gfx_dim_and_convert_rgb565(g, ui->brightness);
     ui->dirty = false;
 }
 
@@ -8076,13 +8275,20 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
         m0_input_event w_dn2 = {M0_IN_WHEEL, 0, 0, 1, M0_KEY_NONE};
         m0_ui_handle_input(ui, &w_dn2, 1.0f / 60.0f);
         if (ui->list_cursor != 1) goto fail;
-        m0_ui_update(ui, 0.05f); /* 50ms < 85ms -> burst 3 */
+        m0_ui_update(ui, 0.05f); /* 50ms < 115ms -> gear 1 (burst 2) -> cursor 3 */
         m0_ui_handle_input(ui, &w_dn2, 1.0f / 60.0f);
-        if (ui->list_cursor != 4 || ui->index_hud_timer <= 0.0f || ui->index_letter[0] != 'B') {
-            fprintf(stderr, "[Round 9 QA] FAIL wheel accel cursor=%d hud=%.2f letter=%s\n",
+        if (ui->list_cursor != 3 || ui->index_hud_timer <= 0.0f || ui->index_letter[0] == '\0') {
+            fprintf(stderr, "[Round 9 QA] FAIL wheel accel g1 cursor=%d hud=%.2f letter=%s\n",
                     ui->list_cursor, ui->index_hud_timer, ui->index_letter);
             goto fail;
         }
+        m0_ui_update(ui, 0.05f); /* 50ms < 115ms -> gear 2 (burst 4) -> cursor 7 */
+        m0_ui_handle_input(ui, &w_dn2, 1.0f / 60.0f);
+        if (ui->list_cursor != 7) {
+            fprintf(stderr, "[Round 9 QA] FAIL wheel accel g2 cursor=%d (want 7)\n", ui->list_cursor);
+            goto fail;
+        }
+        ui->list_cursor = 4;
 
         /* On-The-Go quick menu (O key opens for track 4, promote to next, toggle fav) */
         m0_input_event k_o = {M0_IN_KEY, 0, 0, 0, M0_KEY_ONTHEGO};

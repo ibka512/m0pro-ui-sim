@@ -358,6 +358,8 @@ typedef struct {
     float sim_time;
     float wheel_last_time;
     int wheel_last_dir;
+    uint8_t wheel_burst_gear; /* 0..4 -> 1/2/4/8/16 tracks per tick on rapid spin */
+    bool np_meta_sheet_open;  /* Scheme A bottom sheet for Artist/Album jump */
     char index_letter[8];
     float index_hud_timer;
     float list_hold_timer;
@@ -385,6 +387,7 @@ typedef struct {
     m0_spring swipe_spring;         /* Spatial: horizontal cover offset in px */
     m0_spring qs_spring;            /* Spatial: 0 = closed, 1 = Quick Settings open */
     m0_spring queue_spring;         /* Spatial: 0 = closed, 1 = Queue sheet open */
+    m0_spring np_meta_sheet_spring; /* Spatial: 0 = closed, 1 = Artist/Album jump sheet open */
     m0_spring settings_spring;      /* Spatial: 0 = closed, 1 = Settings hub open */
     m0_spring index_hud_spring;     /* Effects: 0 = hidden, 1 = Alphabet Jump HUD visible */
     m0_spring play_morph_spring;    /* Spatial: 0 = paused rrect, 1 = playing cookie */

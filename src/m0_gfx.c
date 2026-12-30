@@ -372,33 +372,55 @@ void m0_gfx_fill_wavy_track(m0_gfx *g,
 
     int ix0 = clampi((int)floorf(x0 - 1.5f), g->clip_x0, g->clip_x1);
     int ix1 = clampi((int)ceilf(x1 + 1.5f), g->clip_x0, g->clip_x1);
-    int iy0 = clampi((int)floorf(cy - amp - half_t - 1.5f), g->clip_y0, g->clip_y1);
-    int iy1 = clampi((int)ceilf(cy + amp + half_t + 1.5f), g->clip_y0, g->clip_y1);
+    if (ix1 <= ix0) return;
 
-    for (int py = iy0; py < iy1; py++) {
-        float fy = (float)py + 0.5f;
-        for (int px = ix0; px < ix1; px++) {
-            float fx = (float)px + 0.5f;
-            float u = clampf(fx, u_start, u_end);
-            /* 3 damped Newton steps find exact closest point on sine curve -> uniform stroke AA */
-            for (int it = 0; it < 3; it++) {
-                float arg = k * (u - x0) - phase;
-                float s = sinf(arg);
-                float c = cosf(arg);
-                float y = cy + amp * s;
-                float dy = amp * k * c;
-                float d2y = -amp * k * k * s;
-                float f = (u - fx) + (y - fy) * dy;
-                float df = 1.0f + dy * dy + (y - fy) * d2y;
-                if (df < 0.30f) df = 0.30f;
-                u = clampf(u - f / df, u_start, u_end);
+    /* Precompute per-column sine y & normal slope factor (1 trig/sqrt per column vs ~120 per pixel!). */
+    float y_col[M0_W];
+    float inv_sec[M0_W];
+    for (int px = ix0; px < ix1; px++) {
+        float fx = (float)px + 0.5f;
+        float u = clampf(fx, u_start, u_end);
+        float arg = k * (u - x0) - phase;
+        float s = sinf(arg);
+        float c = cosf(arg);
+        y_col[px] = cy + amp * s;
+        float dy_dx = amp * k * c;
+        inv_sec[px] = 1.0f / sqrtf(1.0f + dy_dx * dy_dx);
+    }
+
+    float y_end0 = cy + amp * sinf(k * (u_start - x0) - phase);
+    float y_end1 = cy + amp * sinf(k * (u_end - x0) - phase);
+    float r_aa = half_t + 1.5f;
+    float r_aa_cap = half_t + 1.5f;
+
+    for (int px = ix0; px < ix1; px++) {
+        float fx = (float)px + 0.5f;
+        if (fx < u_start || fx > u_end) {
+            float ex = (fx < u_start) ? u_start : u_end;
+            float ey = (fx < u_start) ? y_end0 : y_end1;
+            float dx = fx - ex;
+            if (fabsf(dx) > r_aa_cap) continue;
+            int iy0 = clampi((int)floorf(ey - r_aa_cap), g->clip_y0, g->clip_y1);
+            int iy1 = clampi((int)ceilf(ey + r_aa_cap), g->clip_y0, g->clip_y1);
+            for (int py = iy0; py < iy1; py++) {
+                float dy = ((float)py + 0.5f) - ey;
+                float d = sqrtf(dx * dx + dy * dy) - half_t;
+                if (d < 0.6f) {
+                    blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+                }
             }
-            float y_u = cy + amp * sinf(k * (u - x0) - phase);
-            float dx = fx - u;
-            float dy = fy - y_u;
-            float d = sqrtf(dx * dx + dy * dy) - half_t;
-            if (d < 0.6f) {
-                blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+        } else {
+            float yc = y_col[px];
+            float isec = inv_sec[px];
+            float span = r_aa / isec;
+            if (span > amp + r_aa) span = amp + r_aa;
+            int iy0 = clampi((int)floorf(yc - span), g->clip_y0, g->clip_y1);
+            int iy1 = clampi((int)ceilf(yc + span), g->clip_y0, g->clip_y1);
+            for (int py = iy0; py < iy1; py++) {
+                float d = fabsf(((float)py + 0.5f) - yc) * isec - half_t;
+                if (d < 0.6f) {
+                    blend_at(g, px, py, color, clampf(0.5f - d, 0.0f, 1.0f));
+                }
             }
         }
     }
@@ -888,6 +910,23 @@ void m0_gfx_convert_to_rgb565(m0_gfx *g) {
         uint16_t gr = (uint16_t)(((c >> 8) & 0xFFu) >> 2);
         uint16_t b = (uint16_t)((c & 0xFFu) >> 3);
         g->fb565[i] = (uint16_t)((r << 11) | (gr << 5) | b);
+    }
+}
+
+void m0_gfx_dim_and_convert_rgb565(m0_gfx *g, float brightness) {
+    brightness = clampf(brightness, 0.20f, 1.0f);
+    if (brightness >= 0.995f) {
+        m0_gfx_convert_to_rgb565(g);
+        return;
+    }
+    uint32_t scale = (uint32_t)(brightness * 256.0f + 0.5f);
+    for (int i = 0; i < M0_W * M0_H; i++) {
+        uint32_t c = g->fb[i];
+        uint32_t r = (((c >> 16) & 0xFFu) * scale) >> 8;
+        uint32_t gr = (((c >> 8) & 0xFFu) * scale) >> 8;
+        uint32_t b = ((c & 0xFFu) * scale) >> 8;
+        g->fb[i] = 0xFF000000u | (r << 16) | (gr << 8) | b;
+        g->fb565[i] = (uint16_t)(((r >> 3) << 11) | ((gr >> 2) << 5) | (b >> 3));
     }
 }
 

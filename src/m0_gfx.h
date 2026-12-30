@@ -107,6 +107,7 @@ void m0_gfx_blit_rrect_feathered_x(m0_gfx *g,
 
 void m0_gfx_dim_screen(m0_gfx *g, float brightness);
 void m0_gfx_convert_to_rgb565(m0_gfx *g);
+void m0_gfx_dim_and_convert_rgb565(m0_gfx *g, float brightness);
 
 /* UTF-8 text measurement & rendering (draws directly into g->fb or arbitrary argb target). */
 int m0_gfx_measure_utf8(m0_gfx *g, const char *utf8, int px_size, m0_font_weight weight);
