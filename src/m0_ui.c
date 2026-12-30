@@ -357,8 +357,17 @@ static inline const uint32_t *track_cover(const m0_ui *ui, int track_idx) {
     if (ui && ui->real_cover_valid && ui->real_cover_track == track_idx) {
         return ui->real_cover;
     }
+    if (ui && ui->swipe_prev_valid && ui->swipe_prev_track == track_idx) {
+        return ui->swipe_prev_cover;
+    }
+    if (ui && ui->swipe_next_valid && ui->swipe_next_track == track_idx) {
+        return ui->swipe_next_cover;
+    }
     if (ui && ui->preview_cover_valid && ui->preview_cover_track == track_idx) {
         return ui->preview_cover;
+    }
+    if (ui && !ui->tab_trans_active && ui->swipe_out_track == track_idx && track_idx >= 0) {
+        return ui->tab_out_cover;
     }
     return ui->covers[track_album_idx(ui, track_idx)];
 }
@@ -861,6 +870,11 @@ int m0_ui_load_real_tracks(m0_ui *ui, const char *const *paths, int count) {
     if (!ui) return 0;
     ui->real_cover_valid = false;
     ui->real_cover_track = -1;
+    ui->swipe_prev_valid = false;
+    ui->swipe_next_valid = false;
+    ui->swipe_prev_track = -1;
+    ui->swipe_next_track = -1;
+    ui->swipe_out_track = -1;
     ui->tab_trans_active = false;
     ui->tab_trans_t = 1.0f;
     ui->tab_decode_pending = false;
@@ -912,6 +926,11 @@ void m0_ui_set_cover_loader(m0_ui *ui, m0_cover_loader_fn fn, void *ctx) {
     if (!ui) return;
     ui->cover_loader = fn;
     ui->cover_loader_ctx = ctx;
+    ui->swipe_prev_valid = false;
+    ui->swipe_next_valid = false;
+    ui->swipe_prev_track = -1;
+    ui->swipe_next_track = -1;
+    ui->swipe_out_track = -1;
     qthumb_reset(ui);
     load_active_track_assets(ui, true);
 }
@@ -2456,7 +2475,44 @@ static int neighbor_track(const m0_ui *ui, int delta) {
 
 static void switch_track(m0_ui *ui, int delta, float start_offset_px, bool keep_velocity) {
     int old_track = ui->active_track;
-    ui->active_track = neighbor_track(ui, delta);
+    int new_track = neighbor_track(ui, delta);
+    /* Snapshot outgoing real cover into tab_out_cover so outgoing slide NEVER flashes fallback art */
+    if (!ui->tab_trans_active) {
+        const uint32_t *old_cov = track_cover(ui, old_track);
+        if (old_cov) {
+            memcpy(ui->tab_out_cover, old_cov, sizeof(ui->tab_out_cover));
+            ui->swipe_out_track = old_track;
+        }
+    }
+    /* Instant 0ms promotion from preloaded swipe neighbor cover when available */
+    if (delta > 0 && ui->swipe_next_valid && ui->swipe_next_track == new_track) {
+        if (ui->real_cover_valid && ui->real_cover_track == old_track) {
+            memcpy(ui->swipe_prev_cover, ui->real_cover, sizeof(ui->swipe_prev_cover));
+            ui->swipe_prev_track = old_track;
+            ui->swipe_prev_valid = true;
+        }
+        memcpy(ui->real_cover, ui->swipe_next_cover, sizeof(ui->real_cover));
+        ui->real_cover_track = new_track;
+        ui->real_cover_valid = true;
+        ui->cover_gen++;
+        m0_theme_from_cover(ui->real_cover, M0_COVER_SIZE, &ui->real_cover_theme);
+        ui->swipe_next_valid = false;
+        ui->swipe_next_track = -1;
+    } else if (delta < 0 && ui->swipe_prev_valid && ui->swipe_prev_track == new_track) {
+        if (ui->real_cover_valid && ui->real_cover_track == old_track) {
+            memcpy(ui->swipe_next_cover, ui->real_cover, sizeof(ui->swipe_next_cover));
+            ui->swipe_next_track = old_track;
+            ui->swipe_next_valid = true;
+        }
+        memcpy(ui->real_cover, ui->swipe_prev_cover, sizeof(ui->real_cover));
+        ui->real_cover_track = new_track;
+        ui->real_cover_valid = true;
+        ui->cover_gen++;
+        m0_theme_from_cover(ui->real_cover, M0_COVER_SIZE, &ui->real_cover_theme);
+        ui->swipe_prev_valid = false;
+        ui->swipe_prev_track = -1;
+    }
+    ui->active_track = new_track;
     ui->swipe_from_track = old_track;
     ui->swipe_dir = (delta >= 0) ? 1 : -1;
 
@@ -4252,6 +4308,29 @@ void m0_ui_update(m0_ui *ui, float dt) {
                 ui->preview_cover_track = ui->preview_cover_want;
                 ui->cover_gen++;
             }
+            ui->dirty = true;
+        }
+    }
+
+    /* Lazy 1-per-frame neighbor cover preload in Now Playing (zero flash on swipe left/right!) */
+    if (!ui->screen_locked && ui->cover_loader && ui->trans_spring.value > 0.85f &&
+        !ui->queue_open && !ui->tab_trans_active && ui->gest != M0_GEST_NP_SWIPE &&
+        m0_ui_track_count(ui) > 1) {
+        int prev_tid = neighbor_track(ui, -1);
+        int next_tid = neighbor_track(ui, 1);
+        if (prev_tid != ui->active_track && ui->swipe_prev_track != prev_tid) {
+            const char *pp = m0_ui_track_path(ui, prev_tid);
+            ui->swipe_prev_track = prev_tid;
+            ui->swipe_prev_valid = (pp && pp[0] &&
+                                    ui->cover_loader(ui->cover_loader_ctx, pp, ui->swipe_prev_cover, M0_COVER_SIZE));
+            ui->cover_gen++;
+            ui->dirty = true;
+        } else if (next_tid != ui->active_track && ui->swipe_next_track != next_tid) {
+            const char *np = m0_ui_track_path(ui, next_tid);
+            ui->swipe_next_track = next_tid;
+            ui->swipe_next_valid = (np && np[0] &&
+                                    ui->cover_loader(ui->cover_loader_ctx, np, ui->swipe_next_cover, M0_COVER_SIZE));
+            ui->cover_gen++;
             ui->dirty = true;
         }
     }
@@ -6761,6 +6840,16 @@ bool m0_ui_needs_redraw(const m0_ui *ui) {
         ui->ipc_meter_hold > 0.0f || ui->enter_click_timer > 0.0f || ui->pwr_click_timer > 0.0f) {
         return true;
     }
+    if (!ui->screen_locked && ui->cover_loader && ui->trans_spring.value > 0.85f &&
+        !ui->queue_open && !ui->tab_trans_active && ui->gest != M0_GEST_NP_SWIPE &&
+        m0_ui_track_count(ui) > 1) {
+        int prev_tid = neighbor_track(ui, -1);
+        int next_tid = neighbor_track(ui, 1);
+        if ((prev_tid != ui->active_track && ui->swipe_prev_track != prev_tid) ||
+            (next_tid != ui->active_track && ui->swipe_next_track != next_tid)) {
+            return true;
+        }
+    }
     if (!ui->screen_locked && ui->cover_loader && ui->trans_spring.value < 0.25f &&
         ui->preview_cover_want >= 0 &&
         !(ui->preview_cover_valid && ui->preview_cover_track == ui->preview_cover_want) &&
@@ -7025,12 +7114,13 @@ void m0_ui_print_memory_budget(const m0_ui *ui) {
     size_t rcov_b   = sizeof(ui->real_cover);
     size_t tcov_b   = sizeof(ui->tab_out_cover);
     size_t bgc_b    = sizeof(ui->bg_scaled);
+    size_t snc_b    = sizeof(ui->swipe_prev_cover) + sizeof(ui->swipe_next_cover);
     size_t qt_b     = sizeof(ui->qthumb_px);
     size_t glyph_b  = sizeof(ui->gfx.glyph_cache);
     size_t theme_b  = sizeof(ui->album_themes) + sizeof(ui->theme_from) +
                       sizeof(ui->theme_to) + sizeof(ui->theme_cur);
     size_t total_b  = sizeof(*ui);
-    size_t state_b  = total_b - (fb32_b + fb16_b + cov_b + rcov_b + tcov_b + bgc_b + qt_b + glyph_b + theme_b);
+    size_t state_b  = total_b - (fb32_b + fb16_b + cov_b + rcov_b + tcov_b + bgc_b + snc_b + qt_b + glyph_b + theme_b);
 
     printf("[M0Pro Memory Budget] Target Hardware: X1000E 64 MB RAM (UI Core Budget < 1.50 MB)\n");
     printf("  - Logical Framebuffer (240x240 ARGB32): %7zu B (%.1f KB)\n", fb32_b, (double)fb32_b / 1024.0);
@@ -7041,6 +7131,8 @@ void m0_ui_print_memory_budget(const m0_ui *ui) {
            M0_COVER_SIZE, M0_COVER_SIZE, rcov_b, (double)rcov_b / 1024.0);
     printf("  - Tab Switch Cover    (1x %dx%d)    : %7zu B (%.1f KB)\n",
            M0_COVER_SIZE, M0_COVER_SIZE, tcov_b, (double)tcov_b / 1024.0);
+    printf("  - Swipe Neighbors     (2x %dx%d)    : %7zu B (%.1f KB)\n",
+           M0_COVER_SIZE, M0_COVER_SIZE, snc_b, (double)snc_b / 1024.0);
     printf("  - Cached Bg Scaled    (1x 240x240)    : %7zu B (%.1f KB)\n", bgc_b, (double)bgc_b / 1024.0);
     printf("  - Queue Thumbnails    (%dx %dx%d)     : %7zu B (%.1f KB)\n",
            M0_QTHUMB_SLOTS, M0_QTHUMB_SIZE, M0_QTHUMB_SIZE, qt_b, (double)qt_b / 1024.0);

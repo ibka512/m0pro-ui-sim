@@ -198,6 +198,14 @@ typedef struct {
     int tab_out_cursor;
     bool tab_decode_pending;
     int tab_decode_tid;
+    /* Preloaded prev/next neighbor covers for flash-free Now Playing swipe (+98 KB) */
+    uint32_t swipe_prev_cover[M0_COVER_SIZE * M0_COVER_SIZE];
+    uint32_t swipe_next_cover[M0_COVER_SIZE * M0_COVER_SIZE];
+    int swipe_prev_track;
+    int swipe_next_track;
+    bool swipe_prev_valid;
+    bool swipe_next_valid;
+    int swipe_out_track; /* reuses tab_out_cover as outgoing slide snapshot (0 extra RAM) */
     /* Pre-scaled 240x240 full-bleed background cache (+225 KB: steady-state blit = single memcpy!) */
     uint32_t bg_scaled[M0_W * M0_H];
     const uint32_t *bg_scaled_src;
