@@ -2,7 +2,7 @@
  * Shanling M0 Pro Linux platform backend (Route A — stock Buildroot 2014.05).
  *
  * All device paths below were verified read-only from stock system.ubi
- * (see /Users/zhou/Projects/m0pro-os/firmware-research/REPORT.md):
+ * (see FIRMWARE_NOTES.md):
  *   - Display   : /dev/fb0 (240x240 RGB565, FBIOGET_VSCREENINFO)
  *   - Backlight : /sys/class/backlight/pwm-backlight.0/brightness
  *   - LCD state : /sys/devices/platform/jz-fb/debug/get_lcd_state
@@ -553,7 +553,7 @@ static inline uint16_t argb32_to_rgb565(uint32_t c) {
  *     -> bind("/tmp/sock_play") -> listen(fd, 1) -> accept()
  *   - hciplayer is the CLIENT: connect("/tmp/sock_play")
  *   - Framing: raw ASCII "{cmd\\payload}" with NO newline, NO length prefix, NO NUL.
- *   See /Users/zhou/Projects/m0pro-os/firmware-research/HCIPLAYER_IPC.md
+ *   See FIRMWARE_NOTES.md
  */
 typedef struct {
     int listen_fd;
