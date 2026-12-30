@@ -1,0 +1,54 @@
+diff --git a/bootloader/x1000/main.c b/bootloader/x1000/main.c
+index 8c0a1fa..bb64a47 100644
+--- a/bootloader/x1000/main.c
++++ b/bootloader/x1000/main.c
+@@ -90,7 +90,10 @@ void main(uint32_t saved_cpm_scratch)
+     /* M0 Pro uses CPM scratch pad for recovery magic — SPL saves it
+      * before zeroing, so we check the value passed to us. No need to
+      * clear since SPL already zeroed the register. */
+-    if(saved_cpm_scratch == RECOVERY_MAGIC)
++    if ((saved_cpm_scratch & 0xffff) == 0x1a1a) {
++        cpm_scratch_set(saved_cpm_scratch & 0xffff0000);
++        boot_of_recovery();
++    } else if(saved_cpm_scratch == RECOVERY_MAGIC)
+         recovery_mode = true;
+ #else
+     (void)saved_cpm_scratch;
+diff --git a/bootloader/x1000/x1000bootloader.h b/bootloader/x1000/x1000bootloader.h
+index 5a80b69..17b18ab 100644
+--- a/bootloader/x1000/x1000bootloader.h
++++ b/bootloader/x1000/x1000bootloader.h
+@@ -106,6 +106,7 @@ struct uimage_header;
+ # define OF_PLAYER_ARGS     OF_RECOVERY_ARGS \
+     " init=/linuxrc ubi.mtd=5 root=ubi0:rootfs ubi.mtd=6 rootfstype=ubifs rw"
+ # define OF_PLAYER_BTN      BUTTON_VOL_DOWN
++# define OF_RECOVERY_NAME   "Shanling recovery"
+ # define OF_RECOVERY_ADDR   0x740000
+ # define OF_RECOVERY_LENGTH (8 * 1024 * 1024)
+ # define OF_RECOVERY_ARGS \
+diff --git a/firmware/target/mips/ingenic_x1000/app.lds b/firmware/target/mips/ingenic_x1000/app.lds
+index 1df0295..23585df 100644
+--- a/firmware/target/mips/ingenic_x1000/app.lds
++++ b/firmware/target/mips/ingenic_x1000/app.lds
+@@ -1,7 +1,7 @@
+ #include "config.h"
+ #include "cpu.h"
+ 
+-OUTPUT_FORMAT("elf32-littlemips")
++OUTPUT_FORMAT("elf32-tradlittlemips")
+ OUTPUT_ARCH(MIPS)
+ ENTRY(_start)
+ STARTUP(target/mips/ingenic_x1000/crt0.o)
+diff --git a/firmware/target/mips/ingenic_x1000/spl.lds b/firmware/target/mips/ingenic_x1000/spl.lds
+index b3e508e..4406a82 100644
+--- a/firmware/target/mips/ingenic_x1000/spl.lds
++++ b/firmware/target/mips/ingenic_x1000/spl.lds
+@@ -1,7 +1,7 @@
+ #include "config.h"
+ #include "cpu.h"
+ 
+-OUTPUT_FORMAT("elf32-littlemips")
++OUTPUT_FORMAT("elf32-tradlittlemips")
+ OUTPUT_ARCH(MIPS)
+ ENTRY(_spl_start)
+ STARTUP(target/mips/ingenic_x1000/spl-start.o)

@@ -7,6 +7,8 @@
 
 - **在线试玩（WebAssembly）**：<https://ibka512.github.io/m0pro-ui-sim/>
   （内置作者 `ib_ka` 本人授权的 7 首原创曲目与 96kbps MP3 试听；其余截图使用纯程序生成封面）
+- **真机运行包（Releases）**：<https://github.com/ibka512/m0pro-ui-sim/releases/latest>
+- **首次刷入与回退教程**：见 [FLASHING.md](FLASHING.md)（纯本地补丁脚本见 `tools/patch_update_bin.py`）
 - **核心内存占用**：实测 `1.43 MB`（`1,501,392 B`，严格控制在 `1.50 MB` 以内）
 - **当前版本**：Fix 26（顶部歌名 + 方案 A 歌手/专辑双大卡 + 5 档滚轮加速 + 波浪进度条查表优化）
 
