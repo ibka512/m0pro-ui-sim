@@ -4864,8 +4864,8 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
     float swipe_x = ui->swipe_spring.value;
     float cov_x, cov_y, cov_s, cov_r;
     float title_cx, title_y, sub_cx, sub_y;
-    /* Settled Now Playing coordinates: Stage 2 slides them straight UP from bottom after Stage 1 clears */
-    compute_morph_geom(row_y, 1.0f, swipe_x, title_w_list, sub_w_list,
+    /* Settled Now Playing coordinates: horizontal swipe handled explicitly below (locked 1:1 to covers) */
+    compute_morph_geom(row_y, 1.0f, 0.0f, title_w_list, sub_w_list,
                        &cov_x, &cov_y, &cov_s, &cov_r,
                        &title_cx, &title_y, &sub_cx, &sub_y);
 
@@ -4884,28 +4884,31 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
     float np_vis = clampf(1.0f - lyr_t / 0.36f, 0.0f, 1.0f);
     np_vis = np_vis * np_vis * (3.0f - 2.0f * np_vis);
 
-    /* Full-bleed Immersive Cover (drawn once per frame: render_list_background already drew it when t < 1) */
+    /* Shared swipe carousel state used by BOTH album covers and title/artist text */
     bool carousel_active = (trans_t > 0.92f && lyr_t < 0.05f && fabsf(swipe_x) > 0.8f);
+    float sx = carousel_active ? clampf(swipe_x * 1.95f, -(float)M0_W, (float)M0_W) : 0.0f;
+    int other_idx = -1;
+    float other_x = 0.0f;
+    if (carousel_active && m0_ui_track_count(ui) > 1) {
+        if (ui->gest == M0_GEST_NP_SWIPE) {
+            if (sx > 0.0f) { other_idx = neighbor_track(ui, -1); other_x = sx - (float)M0_W; }
+            else if (sx < 0.0f) { other_idx = neighbor_track(ui, 1); other_x = sx + (float)M0_W; }
+        } else {
+            other_idx = ui->swipe_from_track;
+            other_x = (sx >= 0.0f) ? (sx - (float)M0_W) : (sx + (float)M0_W);
+        }
+        if (other_idx == ui->active_track) other_idx = -1;
+    }
+
+    /* Full-bleed Immersive Cover (drawn once per frame: render_list_background already drew it when t < 1) */
     bool draw_full_cov = (trans_t >= 0.999f || carousel_active || lyr_t > 0.001f);
     if (draw_full_cov && np_vis > 0.01f) {
         if (carousel_active) {
-            float sx = clampf(swipe_x * 1.95f, -(float)M0_W, (float)M0_W);
             m0_gfx_blit_rrect_scaled(g, track_cover(ui, ui->active_track), M0_COVER_SIZE, M0_COVER_SIZE,
                                      sx, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
-            if (ui->gest == M0_GEST_NP_SWIPE) {
-                int prev_idx = neighbor_track(ui, -1);
-                int next_idx = neighbor_track(ui, 1);
-                if (sx > 0.0f) {
-                    m0_gfx_blit_rrect_scaled(g, track_cover(ui, prev_idx), M0_COVER_SIZE, M0_COVER_SIZE,
-                                             sx - (float)M0_W, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
-                } else if (sx < 0.0f) {
-                    m0_gfx_blit_rrect_scaled(g, track_cover(ui, next_idx), M0_COVER_SIZE, M0_COVER_SIZE,
-                                             sx + (float)M0_W, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
-                }
-            } else {
-                float out_x = (sx >= 0.0f) ? (sx - (float)M0_W) : (sx + (float)M0_W);
-                m0_gfx_blit_rrect_scaled(g, track_cover(ui, ui->swipe_from_track), M0_COVER_SIZE, M0_COVER_SIZE,
-                                         out_x, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
+            if (other_idx >= 0) {
+                m0_gfx_blit_rrect_scaled(g, track_cover(ui, other_idx), M0_COVER_SIZE, M0_COVER_SIZE,
+                                         other_x, 0.0f, (float)M0_W, (float)M0_H, 0.0f, np_vis, false);
             }
         } else {
             m0_gfx_blit_rrect_scaled(g, track_cover(ui, ui->active_track), M0_COVER_SIZE, M0_COVER_SIZE,
@@ -4946,31 +4949,91 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
                                  lx, ly, ls, ls, lr, 1.0f, false);
     }
 
-    /* Stage 2: Track Title & Artist slide UP from the bottom after right panel clears */
+    /* Stage 2: Track Title & Artist (locked 1:1 to cover carousel swipe; identical artist stays stationary) */
     if (np_vis > 0.01f && e2 > 0.01f) {
-        float swipe_text_x = (trans_t > 0.90f && lyr_t < 0.05f) ? clampf(swipe_x * 0.30f, -32.0f, 32.0f) : 0.0f;
-        float swipe_text_a = (trans_t > 0.90f && lyr_t < 0.05f)
-                                 ? clampf(1.0f - fabsf(swipe_x) / 140.0f, 0.25f, 1.0f)
-                                 : 1.0f;
-        float txt_a = np_vis * swipe_text_a * e2;
         float ty = title_y + np_slide_y;
         float sy = sub_y + np_slide_y;
+        float base_a = np_vis * e2;
         uint32_t sub_col = m0_color_lerp_oklab(th->on_surface_variant, th->on_surface, 0.25f);
-        if (trans_t > 0.90f && lyr_t < 0.05f) {
-            draw_marquee_utf8(g, 11.0f + swipe_text_x, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
-                              with_alpha(0xFF000000u, 0.45f * txt_a), ui->marquee_phase, true);
-            draw_marquee_utf8(g, 11.0f + swipe_text_x, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
-                              with_alpha(th->on_surface, txt_a), ui->marquee_phase, true);
-        } else {
-            m0_gfx_draw_utf8(g, title_cx, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
-                             with_alpha(0xFF000000u, 0.35f * txt_a), M0_ALIGN_CENTER);
-            m0_gfx_draw_utf8(g, title_cx, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
-                             with_alpha(th->on_surface, txt_a), M0_ALIGN_CENTER);
-        }
 
-        /* Clean borderless Artist · Album subtitle */
-        m0_gfx_draw_utf8(g, sub_cx, sy - 3.0f, 210.0f, tag_text, 14, M0_WEIGHT_REGULAR,
-                         with_alpha(sub_col, 0.92f * np_vis * e2), M0_ALIGN_CENTER);
+        if (carousel_active && other_idx >= 0) {
+            const char *other_title = m0_ui_track_title(ui, other_idx);
+            const char *cur_artist = m0_ui_track_artist(ui, ui->active_track);
+            const char *other_artist = m0_ui_track_artist(ui, other_idx);
+            bool same_artist = (cur_artist && other_artist && cur_artist[0] &&
+                                strcmp(cur_artist, other_artist) == 0);
+            char other_tag[64];
+            if (!use_demo_catalog(ui)) {
+                snprintf(other_tag, sizeof(other_tag), "%s", other_artist ? other_artist : "");
+            } else {
+#if M0_ENABLE_DEMO_DATA
+                const m0_track *otr = &g_tracks[other_idx % M0_TRACK_COUNT];
+                snprintf(other_tag, sizeof(other_tag), "%s · %s",
+                         g_artists[otr->artist_idx].name, g_albums[otr->album_idx].title);
+#else
+                other_tag[0] = '\0';
+#endif
+            }
+
+            if (ui->reduced_motion) {
+                float p_sw = clampf(fabsf(sx) / (float)M0_W, 0.0f, 1.0f);
+                float a_cur = base_a * (1.0f - p_sw);
+                float a_oth = base_a * p_sw;
+                m0_gfx_draw_utf8(g, 120.0f, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(0xFF000000u, 0.40f * a_cur), M0_ALIGN_CENTER);
+                m0_gfx_draw_utf8(g, 120.0f, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(th->on_surface, a_cur), M0_ALIGN_CENTER);
+                m0_gfx_draw_utf8(g, 120.0f, ty + 1.0f, 218.0f, other_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(0xFF000000u, 0.40f * a_oth), M0_ALIGN_CENTER);
+                m0_gfx_draw_utf8(g, 120.0f, ty, 218.0f, other_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(th->on_surface, a_oth), M0_ALIGN_CENTER);
+                if (same_artist) {
+                    m0_gfx_draw_utf8(g, 120.0f, sy - 3.0f, 210.0f, cur_artist, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+                } else {
+                    m0_gfx_draw_utf8(g, 120.0f, sy - 3.0f, 210.0f, tag_text, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.92f * a_cur), M0_ALIGN_CENTER);
+                    m0_gfx_draw_utf8(g, 120.0f, sy - 3.0f, 210.0f, other_tag, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.92f * a_oth), M0_ALIGN_CENTER);
+                }
+            } else {
+                float cx_cur = 120.0f + sx;
+                float cx_oth = 120.0f + other_x;
+                m0_gfx_draw_utf8(g, cx_cur, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(0xFF000000u, 0.42f * base_a), M0_ALIGN_CENTER);
+                m0_gfx_draw_utf8(g, cx_cur, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(th->on_surface, base_a), M0_ALIGN_CENTER);
+                m0_gfx_draw_utf8(g, cx_oth, ty + 1.0f, 218.0f, other_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(0xFF000000u, 0.42f * base_a), M0_ALIGN_CENTER);
+                m0_gfx_draw_utf8(g, cx_oth, ty, 218.0f, other_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(th->on_surface, base_a), M0_ALIGN_CENTER);
+
+                if (same_artist) {
+                    /* Same artist: stay anchored rock-solid at center */
+                    m0_gfx_draw_utf8(g, 120.0f, sy - 3.0f, 210.0f, cur_artist, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+                } else {
+                    m0_gfx_draw_utf8(g, cx_cur, sy - 3.0f, 210.0f, tag_text, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+                    m0_gfx_draw_utf8(g, cx_oth, sy - 3.0f, 210.0f, other_tag, 14, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+                }
+            }
+        } else {
+            if (trans_t > 0.90f && lyr_t < 0.05f) {
+                draw_marquee_utf8(g, 11.0f, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
+                                  with_alpha(0xFF000000u, 0.45f * base_a), ui->marquee_phase, true);
+                draw_marquee_utf8(g, 11.0f, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
+                                  with_alpha(th->on_surface, base_a), ui->marquee_phase, true);
+            } else {
+                m0_gfx_draw_utf8(g, title_cx, ty + 1.0f, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(0xFF000000u, 0.35f * base_a), M0_ALIGN_CENTER);
+                m0_gfx_draw_utf8(g, title_cx, ty, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(th->on_surface, base_a), M0_ALIGN_CENTER);
+            }
+            m0_gfx_draw_utf8(g, sub_cx, sy - 3.0f, 210.0f, tag_text, 14, M0_WEIGHT_REGULAR,
+                             with_alpha(sub_col, 0.92f * base_a), M0_ALIGN_CENTER);
+        }
     }
 
     /* Stage 2: Wavy Scrubber slides UP with title/artist; Bottom 3 buttons trail slightly behind */
