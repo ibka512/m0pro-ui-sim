@@ -71,7 +71,7 @@ make all
 2. 将编译好的 `m0pro-ui-mipsel` 复制为 TF 卡根目录的 `m0pro-ui`，并核对 SHA-256。
 3. 保留 `m0pro-ui.marker` 即可启动自定义界面；**删掉 `m0pro-ui.marker` 即可立即回到原厂界面或 Rockbox**。
 
-更多硬件与设计说明见 [DESIGN.md](DESIGN.md) 和 [FIRMWARE_NOTES.md](FIRMWARE_NOTES.md)。
+更多硬件与设计说明见 [DESIGN.md](DESIGN.md)、[FIRMWARE_NOTES.md](FIRMWARE_NOTES.md) 与 [开发踩坑与解法总汇](docs/POSTMORTEM.md)。
 
 ---
 

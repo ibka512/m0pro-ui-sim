@@ -7,7 +7,7 @@ An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ing
 
 - **Live Browser Demo (WebAssembly)**: <https://ibka512.github.io/m0pro-ui-sim/>
 - **Prebuilt Binaries (EN & ZH)**: <https://github.com/ibka512/m0pro-ui-sim/releases/latest>
-- **Chinese README & Flashing Guide**: [README.md](README.md) · [FLASHING.md](FLASHING.md)
+- **Chinese README & Flashing Guide**: [README.md](README.md) · [FLASHING.md](FLASHING.md) · [Engineering Postmortem (ZH)](docs/POSTMORTEM.md)
 - **Core Memory Footprint**: `1.43 MB` (`1,501,392 B`, strictly `< 1.50 MB`)
 
 ## Highlights
