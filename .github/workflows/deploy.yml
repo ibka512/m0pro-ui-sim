@@ -36,7 +36,7 @@ jobs:
             -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAP32","ccall"]' \
             -o dist/m0pro.js
           cp -r web/* dist/
-          VER="r24-${GITHUB_SHA::7}"
+          VER="r25-${GITHUB_SHA::7}"
           sed -i "s/__BUILD_VER__/${VER}/g" dist/index.html
           ls -lh dist/ dist/covers/ dist/audio/
 

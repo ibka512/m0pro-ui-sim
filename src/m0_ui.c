@@ -5027,7 +5027,7 @@ static void render_lyrics_layer(m0_ui *ui, float lyr_t) {
             uint32_t col;
             if (!ui->lyrics_synced) {
                 /* Plain unsynced lyrics: all lines evenly legible for free scrolling */
-                col = m0_color_lerp_oklab(th->surface, th->on_surface, 0.90f);
+                col = ui_blend_rgb(th->surface, th->on_surface, 0.90f);
             } else if (is_active) {
                 /* Active line: onSurface on dark surface -> ~16.8:1 contrast (far above >= 7:1) */
                 col = th->on_surface;
@@ -5036,10 +5036,10 @@ static void render_lyrics_layer(m0_ui *ui, float lyr_t) {
                                   with_alpha(th->primary, line_vis));
             } else if (dist == 1) {
                 /* Adjacent lines: clearly readable (>= 7.5:1) yet softer than active line */
-                col = m0_color_lerp_oklab(th->surface, th->on_surface_variant, 0.90f);
+                col = ui_blend_rgb(th->surface, th->on_surface_variant, 0.90f);
             } else {
                 /* Distant lines: gracefully dimmed while staying >= 4.5:1 readable */
-                col = m0_color_lerp_oklab(th->surface, th->on_surface_variant, 0.72f);
+                col = ui_blend_rgb(th->surface, th->on_surface_variant, 0.72f);
             }
 
             float line_x = is_active ? 19.0f : 18.0f;
@@ -5202,7 +5202,11 @@ static void render_now_playing_and_morph(m0_ui *ui, float trans_raw) {
         if (other_idx == ui->active_track) other_idx = -1;
     }
 
-    /* Full-bleed Immersive Cover (drawn once per frame: render_list_background already drew it when t < 1) */
+    /* Full-bleed Immersive Cover (drawn once per frame: render_list_background already drew it when t < 1).
+     * Always clear to th->surface when Lyrics is active/transitioning so previous cover/glow NEVER burns in! */
+    if (lyr_t > 0.001f) {
+        m0_gfx_clear(g, th->surface);
+    }
     bool draw_full_cov = (trans_t >= 0.999f || carousel_active || lyr_t > 0.001f);
     if (draw_full_cov && np_vis > 0.01f) {
         if (carousel_active) {
