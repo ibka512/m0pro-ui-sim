@@ -3708,6 +3708,10 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     ui->swipe_spring.velocity = ui->vel_x;
                     switch_track(ui, -1, clampf(dx - 122.0f, -122.0f, 122.0f), true);
                 } else {
+                    /* Keep the peeked neighbor as swipe_from_track so cover & title retract coherently */
+                    if (fabsf(dx) > 1.0f && m0_ui_track_count(ui) > 1) {
+                        ui->swipe_from_track = neighbor_track(ui, (dx > 0.0f) ? -1 : 1);
+                    }
                     ui->swipe_spring.velocity = clampf(ui->vel_x, -420.0f, 420.0f);
                     m0_spring_set_target(&ui->swipe_spring, 0.0f);
                 }

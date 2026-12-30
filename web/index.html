@@ -31,7 +31,7 @@
 </head>
 <body>
   <header>
-    <div class="title"><span id="dot" class="dot wait"></span>M0 Pro 240×240 模拟器</div>
+    <div class="title"><span id="dot" class="dot wait"></span>M0 Pro 模拟器 <span style="font-size:11px;color:var(--sub);font-weight:500;">__BUILD_VER__</span></div>
     <div class="sizes">
       <button onclick="setSz('real',this)">真机大小</button>
       <button class="on" onclick="setSz('2x',this)">2×</button>
@@ -234,6 +234,9 @@ async function loadIbkaLibrary() {
 }
 
 var Module = {
+  locateFile(path) {
+    return path + '?v=__BUILD_VER__';
+  },
   onRuntimeInitialized() {
     Module._wasm_init();
     ready = true;
@@ -244,6 +247,6 @@ var Module = {
   }
 };
 </script>
-<script src="m0pro.js"></script>
+<script src="m0pro.js?v=__BUILD_VER__"></script>
 </body>
 </html>
