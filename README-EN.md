@@ -1,6 +1,6 @@
 # m0pro-ui (English)
 
-An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ingenic X1000E / 64 MB RAM) running on top of stock Linux/Buildroot — keeping **Bluetooth** and the stock **`hciplayer`** audio engine intact.
+An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ingenic X1000E / 64 MB RAM) running on top of stock Linux/Buildroot — keeping the stock **`hciplayer`** audio engine active and leaving the stock **Bluetooth stack** untouched on device *(note: in-UI Bluetooth control wiring via `libbtctl.so`/`bluealsa` is currently WIP; `v0.26` outputs audio via 3.5mm wired only)*.
 
 > **Disclaimer**
 > Unofficial hobby project, not affiliated with Shanling. This repository contains **no stock firmware, no private signing keys, no sysroot libraries, and no third-party copyrighted audio**. Flash at your own risk; **delete `m0pro-ui.marker`** on your TF card to revert immediately to the stock UI or Rockbox.
