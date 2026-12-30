@@ -1,0 +1,53 @@
+name: Build & Deploy WASM Simulator to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "3.1.74"
+
+      - name: Compile m0pro-ui to WebAssembly
+        run: |
+          mkdir -p dist
+          emcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -DM0_ENABLE_DEMO_DATA=1 -DM0_NO_PNG \
+            src/m0_spring.c src/m0_theme.c src/m0_lyrics_tag.c \
+            src/m0_gfx.c src/m0_ui.c src/main_wasm.c \
+            -sALLOW_MEMORY_GROWTH=1 \
+            -sEXPORTED_FUNCTIONS='["_wasm_init","_wasm_frame","_wasm_ptr","_wasm_wheel","_wasm_key"]' \
+            -sEXPORTED_RUNTIME_METHODS='["HEAPU8","HEAP32"]' \
+            -o dist/m0pro.js
+          cp web/index.html dist/index.html
+          ls -lh dist/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

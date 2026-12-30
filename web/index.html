@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Shanling M0 Pro — 240×240 UI 网页模拟器</title>
+<style>
+  :root { color-scheme: dark; --bg: #0f1115; --card: #191d24; --btn: #232934; --btn-hi: #303948; --accent: #f0a8a0; --txt: #e9edf3; --sub: #8b95a5; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--txt); font-family: -apple-system, system-ui, "PingFang SC", "Noto Sans CJK SC", sans-serif; min-height: 100vh; display: flex; flex-direction: column; align-items: center; }
+  header { width: 100%; max-width: 560px; padding: 14px 16px 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 8px #4ade8088; }
+  .dot.wait { background: #facc15; box-shadow: none; }
+  .sizes { display: flex; gap: 6px; }
+  .sizes button { background: var(--btn); border: 1px solid #ffffff14; color: var(--sub); border-radius: 999px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+  .sizes button.on { background: var(--accent); color: #1a1112; border-color: transparent; font-weight: 600; }
+  .stage { background: var(--card); padding: 12px; border-radius: 22px; box-shadow: 0 12px 36px #00000080; border: 1px solid #ffffff12; margin: 4px 12px 12px; display: flex; align-items: center; justify-content: center; }
+  #scr { display: block; border-radius: 10px; background: #000; touch-action: none; cursor: pointer; }
+  #scr.sz-real { width: 144px; height: 144px; }
+  #scr.sz-2x { width: 480px; height: 480px; max-width: 92vw; max-height: 92vw; }
+  #scr.sz-fit { width: min(92vw, 620px); height: min(92vw, 620px); }
+  .deck { width: 100%; max-width: 560px; padding: 0 12px 18px; display: flex; flex-direction: column; gap: 8px; }
+  .row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+  .row.three { grid-template-columns: repeat(3, 1fr); }
+  .btn { background: var(--btn); color: var(--txt); border: 1px solid #ffffff14; border-radius: 14px; padding: 13px 4px; font-size: 13px; font-weight: 500; text-align: center; cursor: pointer; }
+  .btn:active { background: var(--btn-hi); transform: scale(0.96); }
+  .btn.pri { background: #3b2a2d; border-color: #f0a8a055; color: #ffd4cf; }
+  .hint { color: var(--sub); font-size: 12px; text-align: center; padding: 2px 16px 20px; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="title"><span id="dot" class="dot wait"></span>M0 Pro 240×240 模拟器</div>
+    <div class="sizes">
+      <button onclick="setSz('real',this)">真机大小</button>
+      <button class="on" onclick="setSz('2x',this)">2×</button>
+      <button onclick="setSz('fit',this)">大屏</button>
+    </div>
+  </header>
+  <div class="stage">
+    <canvas id="scr" width="240" height="240" class="sz-2x"></canvas>
+  </div>
+  <div class="deck">
+    <div class="row">
+      <button class="btn pri" onclick="wheel(-1)">滚轮 ↑</button>
+      <button class="btn pri" onclick="wheel(1)">滚轮 ↓</button>
+      <button class="btn pri" onclick="key(K.ENTER)">单击</button>
+      <button class="btn" onclick="key(K.WHEEL_DBL)">双击</button>
+      <button class="btn" onclick="key(K.WHEEL_TPL)">三击</button>
+    </div>
+    <div class="row">
+      <button class="btn" onclick="key(K.POWER)">熄屏/亮屏</button>
+      <button class="btn" onclick="key(K.ESC)">返回</button>
+      <button class="btn" onclick="key(K.LYRICS)">歌词</button>
+      <button class="btn" onclick="key(K.QUEUE)">队列</button>
+      <button class="btn" onclick="key(K.SETTINGS)">设置</button>
+    </div>
+    <div class="row">
+      <button class="btn" onclick="key(K.LEFT)">上一首</button>
+      <button class="btn pri" onclick="key(K.SPACE)">播放/暂停</button>
+      <button class="btn" onclick="key(K.RIGHT)">下一首</button>
+      <button class="btn" onclick="key(K.FAVORITE)">收藏</button>
+      <button class="btn" onclick="key(K.READER)">阅读</button>
+    </div>
+    <div class="row three">
+      <button class="btn" onclick="key(K.TAB)">切分类 (Tab)</button>
+      <button class="btn" onclick="key(K.PLAY_MODE)">播放顺序</button>
+      <button class="btn" onclick="key(K.REDUCED_MOTION)">减弱动画</button>
+    </div>
+  </div>
+  <div class="hint">
+    纯浏览器本地运行 · 60fps 触控直达（内置 12 首演示曲目，不含任何版权音频）<br>
+    直接用手指点击或上下左右滑动；选歌页点左下角「曲目」切换 曲目/音乐人/专辑/文件夹
+  </div>
+<script>
+const K = {
+  UP:1, DOWN:2, LEFT:3, RIGHT:4, SPACE:5, ESC:6, TAB:7, ENTER:8,
+  REDUCED_MOTION:9, POWER:10, LYRICS:11, PLAY_MODE:12, FAVORITE:13,
+  CHARGING:14, QUEUE:15, SETTINGS:16, CLOCK_FACE:17, ONTHEGO:18,
+  WHEEL_DBL:19, WHEEL_TPL:20, READER:21
+};
+const scr = document.getElementById('scr');
+const ctx = scr.getContext('2d');
+const dot = document.getElementById('dot');
+let ready = false, lastT = performance.now();
+let dragging = false, activeId = null;
+
+function setSz(mode, btn) {
+  scr.className = 'sz-' + mode;
+  document.querySelectorAll('.sizes button').forEach(b => b.classList.remove('on'));
+  btn.classList.add('on');
+}
+function wheel(d) { if (ready) Module._wasm_wheel(d); }
+function key(k) { if (ready) Module._wasm_key(k); }
+
+function toDevXY(e) {
+  const r = scr.getBoundingClientRect();
+  const x = Math.max(0, Math.min(239.9, (e.clientX - r.left) * 240 / r.width));
+  const y = Math.max(0, Math.min(239.9, (e.clientY - r.top) * 240 / r.height));
+  return [x, y];
+}
+
+scr.addEventListener('pointerdown', e => {
+  if (!ready) return;
+  e.preventDefault();
+  scr.setPointerCapture(e.pointerId);
+  dragging = true;
+  activeId = e.pointerId;
+  const [x, y] = toDevXY(e);
+  Module._wasm_ptr(0, x, y);
+});
+scr.addEventListener('pointermove', e => {
+  if (!ready || !dragging || e.pointerId !== activeId) return;
+  e.preventDefault();
+  const [x, y] = toDevXY(e);
+  Module._wasm_ptr(1, x, y);
+});
+function endPtr(e) {
+  if (!ready || !dragging || e.pointerId !== activeId) return;
+  e.preventDefault();
+  dragging = false;
+  activeId = null;
+  const [x, y] = toDevXY(e);
+  Module._wasm_ptr(2, x, y);
+}
+scr.addEventListener('pointerup', endPtr);
+scr.addEventListener('pointercancel', endPtr);
+scr.addEventListener('wheel', e => {
+  if (!ready) return;
+  e.preventDefault();
+  Module._wasm_wheel(e.deltaY > 0 ? 1 : -1);
+}, { passive: false });
+
+window.addEventListener('keydown', e => {
+  if (!ready) return;
+  const map = {
+    ArrowUp: () => wheel(-1), ArrowDown: () => wheel(1),
+    ArrowLeft: () => key(K.LEFT), ArrowRight: () => key(K.RIGHT),
+    ' ': () => key(K.SPACE), Escape: () => key(K.ESC),
+    Enter: () => key(K.ENTER), Tab: () => key(K.TAB),
+    p: () => key(K.POWER), l: () => key(K.LYRICS),
+    u: () => key(K.QUEUE), g: () => key(K.SETTINGS),
+    f: () => key(K.FAVORITE), m: () => key(K.PLAY_MODE),
+    b: () => key(K.READER), r: () => key(K.REDUCED_MOTION)
+  };
+  const fn = map[e.key];
+  if (fn) { e.preventDefault(); fn(); }
+});
+
+function tick(now) {
+  const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
+  lastT = now;
+  if (ready) {
+    const ptr = Module._wasm_frame(dt);
+    const bytes = new Uint8ClampedArray(Module.HEAPU8.buffer, ptr, 240 * 240 * 4);
+    ctx.putImageData(new ImageData(bytes, 240, 240), 0, 0);
+  }
+  requestAnimationFrame(tick);
+}
+
+var Module = {
+  onRuntimeInitialized() {
+    Module._wasm_init();
+    ready = true;
+    dot.className = 'dot';
+    lastT = performance.now();
+    requestAnimationFrame(tick);
+  }
+};
+</script>
+<script src="m0pro.js"></script>
+</body>
+</html>
