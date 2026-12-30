@@ -1,6 +1,6 @@
 # m0pro-ui (English)
 
-An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ingenic X1000E / 64 MB RAM) running on top of stock Linux/Buildroot — keeping the stock **`hciplayer`** audio engine active and leaving the stock **Bluetooth stack** untouched on device *(note: v0.33 includes Fix 28–33 — perf hot-path & partial dirty-row redraw, cover dedup, HD covers, async cover decoding, BT bring-up + `pair/trust/connect`, stock features & CUE virtual track expansion — Fix 33 hardware FPS/flicker verification pending; `libbtctl.so` LDAC/SBC & Synclink D-Bus setters remain WIP)*.
+An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ingenic X1000E / 64 MB RAM) running on top of stock Linux/Buildroot — keeping the stock **`hciplayer`** audio engine and stock **Bluetooth stack** active on device *(v0.39 includes Fix 34–39: BT `axp2101_aldo1` power via `ioctl(0xc0044d0e)` & auto-disconnect verified on hardware, right-edge fast-jump scrub bar + 6-gear wheel accel verified on 2,999 tracks, and `dbus-send` wiring for `SetCodecPriority` / `SetLDACQuality` / `SetSynclink` awaiting hardware check alongside 4.4mm balanced listening)*.
 
 > **Disclaimer**
 > Unofficial hobby project, not affiliated with Shanling. This repository contains **no stock firmware, no private signing keys, no sysroot libraries, and no third-party copyrighted audio**. Flash at your own risk; **delete `m0pro-ui.marker`** on your TF card to revert immediately to the stock UI or Rockbox.
@@ -9,7 +9,11 @@ An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ing
 - **Prebuilt Binaries (EN & ZH)**: <https://github.com/ibka512/m0pro-ui-sim/releases/latest>
 - **Chinese README & Flashing Guide**: [README.md](README.md) · [FLASHING.md](FLASHING.md) · [Engineering Postmortem (ZH)](docs/POSTMORTEM.md)
 - **Core Memory Footprint**: `1.43 MB` (`1,502,656 B`, strictly `< 1.50 MB`)
-- **Latest Fixes (v0.33)**: Hot-path perf optimization (`O(1)` glyph hash table `+1,064 B`, algebraic `8θ` solid-fill cookie button, settled Now Playing partial redraw `y=152..240` verified pixel-identical via `memcmp`, duplicate cover decode prevention & neighbor reuse, lower background decode thread priority), plus Fix 28–32 (CUE virtual tracks & `0ms` seek switching, remaining stock features excl. A–B repeat, native `240×240` HD covers, async pthread cover decoder, BT wiring).
+- **Latest Fixes (v0.39)**:
+  - **Bluetooth power & auto-disconnect (Fix 34–38, hardware-verified)**: Confirmed stock `shanling-play` enables `axp2101_aldo1` (3.3 V BT rail) via `/dev/shanling_dac` `ioctl(0xc0044d0e, val=1/0)` — fixes `OP_H5_SYNC` timeout (`hci0 ready=1`, zero freeze loop). Non-blocking background `bluetoothctl info <MAC>` polling (every 2.5 s, 2-strike debounce) auto-pauses and reverts `outputway=0` when headphones power off.
+  - **Fast browsing for 2,999 tracks (Fix 34 & 38, hardware-verified)**: `112×112` direct preview decode + `16ms` debounce, right-edge fast-jump scrub bar (`0%→100%` jump + centered initial HUD), and 6-gear wheel acceleration (`1→2→4→12→32→64` tracks/tick, `0.28s` half-turn window).
+  - **D-Bus codec & Synclink wiring (Fix 39, pending hardware check)**: Extracted `libbtctl.so` from `system.ubi` and wired non-blocking `dbus-send --system` calls to `shanling.bluez` (`SetCodecPriority`, `SetSynclink`) and `shanling.bluealsa` (`SetLDACQuality`).
+  - **Previous (v0.33)**: Hot-path perf optimization, partial Now Playing redraw (`y=152..240`), cover dedup, async pthread cover decoder, CUE virtual tracks, and remaining stock features (excl. A–B repeat).
 
 ## Highlights
 - **Top-Title Full-Bleed Now Playing**: unobstructed center cover (tap center for lyrics); tap `Artist · Album` for a 2-card bottom sheet with track counts to browse artist/album.

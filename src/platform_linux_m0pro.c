@@ -108,6 +108,7 @@ extern void m0_platform_ft_font_shutdown(void);
  *   - 0xc0044d1f: ES9219_set_mute(val) -> 0 = UNMUTE, 1 = MUTE */
 #define M0_DAC_IOCTL_SET_VOL     0xc0044d00u
 #define M0_DAC_IOCTL_SET_GAIN    0xc0044d0du
+#define M0_DAC_IOCTL_REG_PWR     0xc0044d0eu  /* shanling-play 0x5592b4: 0/1=axp2101_aldo1(BT), 10/11=aldo4 */
 #define M0_DAC_IOCTL_SET_FILTER  0xc0044d19u
 #define M0_DAC_IOCTL_DAC_PWR     0xc0044d1au
 #define M0_DAC_IOCTL_OUTPUT_MODE 0xc0044d1cu
@@ -2282,13 +2283,51 @@ static int bt_parse_bluetoothctl_devices(const char *text,
     return found;
 }
 
+static int bt_parse_connected_status(const char *text) {
+    if (!text) return -1;
+    if (strstr(text, "Connected: yes") != NULL) return 1;
+    if (strstr(text, "Connected: no") != NULL) return 0;
+    return -1;
+}
+
+static bool bt_format_codec_dbus_cmd(char *out, size_t cap, int codec_idx) {
+    if (!out || cap < 120) return false;
+    /* Endpoints confirmed from stock /usr/lib/libbtctl.so:
+     *   shanling.bluez /shanling/bluez shanling.bluez.SetCodecPriority int32:<prio>
+     *   shanling.bluealsa /shanling/bluealsa shanling.bluealsa.SetLDACQuality int32:<q> */
+    if (codec_idx < 0 || codec_idx > 3) return false;
+    if (codec_idx == 0) {
+        int n = snprintf(out, cap,
+                         "dbus-send --system --dest=shanling.bluez /shanling/bluez shanling.bluez.SetCodecPriority int32:0 >/dev/null 2>&1; "
+                         "dbus-send --system --dest=shanling.bluealsa /shanling/bluealsa shanling.bluealsa.SetLDACQuality int32:2 >/dev/null 2>&1 &");
+        return n > 0 && (size_t)n < cap;
+    }
+    int n = snprintf(out, cap,
+                     "dbus-send --system --dest=shanling.bluez /shanling/bluez shanling.bluez.SetCodecPriority int32:%d >/dev/null 2>&1 &",
+                     codec_idx);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool bt_format_synclink_dbus_cmd(char *out, size_t cap, bool on) {
+    if (!out || cap < 110) return false;
+    int n = snprintf(out, cap,
+                     "dbus-send --system --dest=shanling.bluez /shanling/bluez shanling.bluez.SetSynclink int32:%d >/dev/null 2>&1 &",
+                     on ? 1 : 0);
+    return n > 0 && (size_t)n < cap;
+}
+
 typedef struct {
     bool stack_up;
+    bool stack_attempted;
     bool rx_running;
     int last_mode;
     int last_codec;
     int last_paired_idx;
     char connected_mac[18];
+    uint64_t connect_start_ms;
+    uint64_t last_poll_ms;
+    bool poll_inflight;
+    int disc_strikes;
 } m0_bt_sync_state;
 
 #if !defined(M0_PLATFORM_DRYRUN)
@@ -2302,6 +2341,11 @@ static void bt_hw_load_devices_from_tmp(m0_ui *ui) {
     char names[3][28];
     char macs[3][18];
     int cnt = bt_parse_bluetoothctl_devices(buf, names, macs, 3);
+    fprintf(stdout, "[BT] bluetoothctl output (%zu B) -> parsed %d device(s)\n", got, cnt);
+    if (cnt == 0 && got > 0) {
+        size_t sn = got > 320 ? 320 : got;
+        fprintf(stdout, "[BT] raw: %.*s\n", (int)sn, buf);
+    }
     ui->bt_real_active = true;
     ui->bt_dev_count = cnt;
     for (int i = 0; i < 3; i++) {
@@ -2317,34 +2361,78 @@ static void bt_hw_load_devices_from_tmp(m0_ui *ui) {
     ui->dirty = true;
 }
 
-static void bt_hw_start_stack(m0_bt_sync_state *bt) {
-    if (bt->stack_up) return;
-    fprintf(stdout, "[BT] bringing up stock Realtek + BlueZ + bluealsa stack\n");
-    (void)system("amixer sset 'axp2101_aldo1' on >/dev/null 2>&1 || true");
-    (void)system("pidof rtk_hciattach >/dev/null 2>&1 || (rtk_hciattach -n -s 115200 ttyS0 rtk_h5 >/dev/null 2>&1 &)");
-    (void)system("pidof bluetoothd >/dev/null 2>&1 || (bluetoothd -nd >/dev/null 2>&1 &)");
-    (void)system("sleep 1; hciconfig hci0 reset >/dev/null 2>&1; hciconfig -a hci0 sspmode 1 >/dev/null 2>&1; hciconfig -a hci0 noauth >/dev/null 2>&1; pidof bluealsa >/dev/null 2>&1 || (bluealsa >/dev/null 2>&1 &)");
-    bt->stack_up = true;
+static void bt_hw_set_aldo1_power(int dac_fd, bool on) {
+    if (dac_fd < 0) {
+        fprintf(stdout, "[BT] WARNING: dac_fd<0, cannot toggle axp2101_aldo1 via 0xc0044d0e\n");
+        return;
+    }
+    int val = on ? 1 : 0; /* Stock shanling-play 0x5592b4: 0/1 = axp2101_aldo1, 10/11 = axp2101_aldo4 */
+    int rc = ioctl(dac_fd, M0_DAC_IOCTL_REG_PWR, &val);
+    fprintf(stdout, "[BT] ioctl(dac_fd=%d, 0xc0044d0e, val=%d) axp2101_aldo1 -> rc=%d errno=%d\n",
+            dac_fd, val, rc, rc == 0 ? 0 : errno);
 }
 
-static void bt_hw_stop_stack(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt) {
+static void bt_hw_start_stack(int dac_fd, m0_bt_sync_state *bt) {
+    if (bt->stack_up) return;
+    bt->stack_attempted = true;
+    fprintf(stdout, "[BT] bringing up stock Realtek + BlueZ + bluealsa stack\n");
+    bt_hw_set_aldo1_power(dac_fd, true);
+    /* Give RTL8761B 200ms after 3.3V rail comes up before H5 sync. */
+    {
+        struct timespec ts = {0, 200000000L};
+        nanosleep(&ts, NULL);
+    }
+    (void)system("pidof rtk_hciattach >/dev/null 2>&1 || (rtk_hciattach -n -s 115200 ttyS0 rtk_h5 >/tmp/m0_rtk.log 2>&1 &)");
+    /* Realtek RTL8761B uploads 42KB firmware over 115200 baud UART; poll up to 8s for hci0. */
+    bool hci_ready = false;
+    for (int i = 0; i < 40; i++) {
+        struct stat st;
+        if (stat("/sys/class/bluetooth/hci0", &st) == 0) {
+            hci_ready = true;
+            break;
+        }
+        struct timespec ts = {0, 200000000L};
+        nanosleep(&ts, NULL);
+    }
+    fprintf(stdout, "[BT] hci0 ready=%d\n", (int)hci_ready);
+    (void)system("pidof bluetoothd >/dev/null 2>&1 || (bluetoothd -nd >/tmp/m0_bluetoothd.log 2>&1 &)");
+    if (hci_ready) {
+        (void)system("hciconfig hci0 up >/dev/null 2>&1; hciconfig hci0 reset >/dev/null 2>&1; hciconfig -a hci0 sspmode 1 >/dev/null 2>&1; hciconfig -a hci0 noauth >/dev/null 2>&1; hciconfig hci0 piscan >/dev/null 2>&1 || true");
+    } else {
+        fprintf(stdout, "[BT] WARNING: /sys/class/bluetooth/hci0 not found after 8s\n");
+        (void)system("cat /tmp/m0_rtk.log 2>/dev/null | head -n 10");
+    }
+    (void)system("pidof bluealsa >/dev/null 2>&1 || (bluealsa >/tmp/m0_bluealsa.log 2>&1 &)");
+    {
+        struct timespec ts = {0, 300000000L};
+        nanosleep(&ts, NULL);
+    }
+    (void)system("echo '[BT] procs:' \"$(pidof rtk_hciattach bluetoothd bluealsa)\"; hciconfig -a 2>&1 | head -n 8");
+    bt->stack_up = hci_ready;
+}
+
+static void bt_hw_stop_stack(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt) {
     char cmd[48];
     if (srv && srv->client_fd >= 0) {
         if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
         if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
     }
-    if (bt->stack_up || bt->rx_running) {
+    if (bt->stack_up || bt->stack_attempted || bt->rx_running) {
         fprintf(stdout, "[BT] tearing down bluealsa/bluetoothd/rtk_hciattach -> wired 3.5mm\n");
         (void)system("killall -9 usbdacbtplay bluealsa bluetoothd rtk_hciattach >/dev/null 2>&1; rm -rf /var/run/bluealsa");
+        bt_hw_set_aldo1_power(dac_fd, false);
     }
     bt->stack_up = false;
+    bt->stack_attempted = false;
     bt->rx_running = false;
     bt->connected_mac[0] = '\0';
     bt->last_paired_idx = -1;
+    bt->poll_inflight = false;
+    bt->disc_strikes = 0;
     (void)ui;
 }
 
-static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt) {
+static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt, uint64_t now_ms) {
     char cmd[128];
     const char *mac = (ui->bt_paired_idx >= 0 && ui->bt_paired_idx < ui->bt_dev_count)
                           ? ui->bt_dev_macs[ui->bt_paired_idx]
@@ -2373,6 +2461,10 @@ static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_sta
             if (hci_fmt_outputway(cmd, sizeof(cmd), true)) (void)hci_ipc_send_cmd(srv, cmd, true);
         }
         snprintf(bt->connected_mac, sizeof(bt->connected_mac), "%s", mac);
+        bt->connect_start_ms = now_ms;
+        bt->last_poll_ms = now_ms;
+        bt->poll_inflight = false;
+        bt->disc_strikes = 0;
         fprintf(stdout, "[BT] Tx route -> %s (outputway=1 plug:bluealsa)\n", mac);
     } else {
         if (srv && srv->client_fd >= 0) {
@@ -2389,15 +2481,34 @@ static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_sta
             bt->rx_running = true;
         }
         snprintf(bt->connected_mac, sizeof(bt->connected_mac), "%s", mac);
+        bt->connect_start_ms = now_ms;
+        bt->last_poll_ms = now_ms;
+        bt->poll_inflight = false;
+        bt->disc_strikes = 0;
         fprintf(stdout, "[BT] Rx route <- %s (usbdacbtplay plug:bluealsa 44100)\n", mac);
     }
 }
 
-static void bt_sync_tick(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt) {
+static void bt_sync_tick(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt, uint64_t now_ms) {
     if (ui->bt_scan_requested) {
         ui->bt_scan_requested = false;
-        bt_hw_start_stack(bt);
-        (void)system("(printf 'scan on\\n'; sleep 4; printf 'paired-devices\\ndevices\\nquit\\n') | bluetoothctl > /tmp/m0_bt_devs.txt 2>&1");
+        if (!bt->stack_up) {
+            bt->stack_attempted = false;
+            bt_hw_start_stack(dac_fd, bt);
+        }
+        if (!bt->stack_up) {
+            ui->bt_scanning = false;
+            ui->bt_scan_timer = 0.0f;
+            snprintf(ui->toast_text, sizeof(ui->toast_text), "蓝牙芯片未响应");
+            ui->toast_timer = 2.0f;
+            ui->dirty = true;
+            return;
+        }
+        (void)system("rm -f /tmp/m0_bt_devs.txt; "
+                     "(printf 'power on\\nagent NoInputNoOutput\\ndefault-agent\\nscan on\\n'; "
+                     "sleep 6; "
+                     "printf 'paired-devices\\ndevices\\nscan off\\nquit\\n') "
+                     "| bluetoothctl > /tmp/m0_bt_devs.txt 2>&1");
         bt_hw_load_devices_from_tmp(ui);
         ui->bt_scanning = false;
         ui->bt_scan_timer = 0.0f;
@@ -2411,27 +2522,98 @@ static void bt_sync_tick(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *s
     }
 
     if (!ui->bt_enabled) {
-        if (bt->stack_up || bt->rx_running) {
-            bt_hw_stop_stack(srv, ui, st, bt);
+        if (bt->stack_up || bt->stack_attempted || bt->rx_running) {
+            bt_hw_stop_stack(srv, dac_fd, ui, st, bt);
         }
         return;
     }
 
-    if (!bt->stack_up) {
-        bt_hw_start_stack(bt);
-        (void)system("printf 'paired-devices\\nquit\\n' | bluetoothctl > /tmp/m0_bt_devs.txt 2>&1");
-        bt_hw_load_devices_from_tmp(ui);
+    if (!bt->stack_up && !bt->stack_attempted) {
+        bt_hw_start_stack(dac_fd, bt);
+        if (bt->stack_up) {
+            (void)system("printf 'paired-devices\\nquit\\n' | bluetoothctl > /tmp/m0_bt_devs.txt 2>&1");
+            bt_hw_load_devices_from_tmp(ui);
+        }
     }
 
     if ((int)ui->bt_codec != bt->last_codec) {
         bt->last_codec = (int)ui->bt_codec;
-        fprintf(stdout, "[BT] codec=%d selected (libbtctl D-Bus setter pending struct check)\n", bt->last_codec);
+        char dcmd[280];
+        if (bt_format_codec_dbus_cmd(dcmd, sizeof(dcmd), bt->last_codec)) {
+            (void)system(dcmd);
+            fprintf(stdout, "[BT] codec=%d applied via D-Bus shanling.bluez SetCodecPriority\n", bt->last_codec);
+        }
     }
 
     if ((int)ui->bt_mode != bt->last_mode || ui->bt_paired_idx != bt->last_paired_idx) {
         bt->last_mode = (int)ui->bt_mode;
         bt->last_paired_idx = ui->bt_paired_idx;
-        bt_hw_apply_route(srv, ui, st, bt);
+        if (ui->bt_paired_idx < 0) {
+            bt->connected_mac[0] = '\0';
+            bt->poll_inflight = false;
+            bt->disc_strikes = 0;
+            if (bt->rx_running) {
+                (void)system("killall -9 usbdacbtplay >/dev/null 2>&1");
+                bt->rx_running = false;
+            }
+            if (srv && srv->client_fd >= 0) {
+                char cmd[48];
+                if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
+                if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
+            }
+        } else {
+            bt_hw_apply_route(srv, ui, st, bt, now_ms);
+        }
+    }
+
+    /* Non-blocking auto-disconnect watcher: poll `bluetoothctl info <MAC>` every 2.5s after 6s connect grace. */
+    if (bt->stack_up && bt_is_valid_mac(bt->connected_mac) && (now_ms - bt->connect_start_ms) >= 6000u) {
+        if (bt->poll_inflight && (now_ms - bt->last_poll_ms) >= 1000u) {
+            bt->poll_inflight = false;
+            FILE *fp = fopen("/tmp/m0_bt_conn.txt", "rb");
+            if (fp) {
+                char buf[1024];
+                size_t got = fread(buf, 1, sizeof(buf) - 1, fp);
+                fclose(fp);
+                buf[got] = '\0';
+                int cst = bt_parse_connected_status(buf);
+                if (cst == 1) {
+                    bt->disc_strikes = 0;
+                } else if (cst == 0) {
+                    bt->disc_strikes++;
+                    fprintf(stdout, "[BT] poll %s -> Connected: no (strike %d/2)\n", bt->connected_mac, bt->disc_strikes);
+                    if (bt->disc_strikes >= 2) {
+                        char cmd[48];
+                        fprintf(stdout, "[BT] disconnect detected (%s) -> auto-pause & outputway=0\n", bt->connected_mac);
+                        if (bt->rx_running) {
+                            (void)system("killall -9 usbdacbtplay >/dev/null 2>&1");
+                            bt->rx_running = false;
+                        }
+                        if (srv && srv->client_fd >= 0) {
+                            if (ui->playing && hci_fmt_pause(cmd, sizeof(cmd))) (void)hci_ipc_send_cmd(srv, cmd, true);
+                            if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
+                            if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
+                        }
+                        ui->playing = false;
+                        ui->bt_paired_idx = -1;
+                        bt->last_paired_idx = -1;
+                        bt->connected_mac[0] = '\0';
+                        bt->disc_strikes = 0;
+                        snprintf(ui->toast_text, sizeof(ui->toast_text), "蓝牙耳机已断开");
+                        ui->toast_timer = 2.0f;
+                        ui->dirty = true;
+                    }
+                }
+            }
+        } else if (!bt->poll_inflight && (now_ms - bt->last_poll_ms) >= 2500u) {
+            char qcmd[160];
+            snprintf(qcmd, sizeof(qcmd),
+                     "rm -f /tmp/m0_bt_conn.txt; (printf 'info %s\\nquit\\n' | bluetoothctl > /tmp/m0_bt_conn.txt 2>&1 &)",
+                     bt->connected_mac);
+            (void)system(qcmd);
+            bt->poll_inflight = true;
+            bt->last_poll_ms = now_ms;
+        }
     }
 }
 #endif
@@ -2619,7 +2801,6 @@ static void resampler_horiz_bilinear(const m0_cover_resampler *rs, const uint8_t
 
 static void resampler_push_row(m0_cover_resampler *rs, int sy, const uint8_t *row) {
     if (!rs->out_argb || rs->cur_dy >= rs->dst_size) return;
-    if ((sy & 63) == 0) sched_yield();
     if (sy < rs->y0 || sy >= rs->y0 + rs->crop) return;
     int cy = sy - rs->y0;
     if (!rs->upscale) {
@@ -3503,8 +3684,9 @@ static void *m0_async_cover_worker(void *arg) {
     static uint32_t scratch[M0_W * M0_H];
     uint32_t cache_clock = 0;
 #if defined(__linux__) && !defined(M0_PLATFORM_DRYRUN)
-    /* Lower only this worker thread's priority on Linux NPTL so hciplayer (nice -10) & UI (nice 0) win CPU */
-    (void)setpriority(PRIO_PROCESS, 0, 10);
+    /* Keep worker slightly below UI (nice 0) but far from starving during active scrolling;
+     * hciplayer runs at nice -10 so audio playback always preempts both. */
+    (void)setpriority(PRIO_PROCESS, 0, 1);
 #endif
     for (;;) {
         char path[512];
@@ -4174,7 +4356,21 @@ static bool test_bt_hw_wiring(m0_font_provider font) {
              strcmp(macs[0], "AA:BB:CC:DD:EE:FF") == 0 &&
              strcmp(names[0], "My Studio Cans") == 0 &&
              strcmp(macs[1], "11:22:33:44:55:66") == 0 &&
-             strcmp(names[1], "Pocket Phone") == 0;
+             strcmp(names[1], "Pocket Phone") == 0 &&
+             bt_parse_connected_status("Device AA:BB:CC:DD:EE:FF\n\tConnected: yes\n") == 1 &&
+             bt_parse_connected_status("Device AA:BB:CC:DD:EE:FF\n\tConnected: no\n") == 0 &&
+             bt_parse_connected_status("Device not available\n") == -1;
+    }
+    if (ok) {
+        char dcmd[280];
+        ok = bt_format_codec_dbus_cmd(dcmd, sizeof(dcmd), 0) &&
+             strstr(dcmd, "shanling.bluez.SetCodecPriority int32:0") != NULL &&
+             strstr(dcmd, "shanling.bluealsa.SetLDACQuality int32:2") != NULL &&
+             bt_format_codec_dbus_cmd(dcmd, sizeof(dcmd), 3) &&
+             strstr(dcmd, "shanling.bluez.SetCodecPriority int32:3") != NULL &&
+             !bt_format_codec_dbus_cmd(dcmd, sizeof(dcmd), 9) &&
+             bt_format_synclink_dbus_cmd(dcmd, sizeof(dcmd), true) &&
+             strstr(dcmd, "shanling.bluez.SetSynclink int32:1") != NULL;
     }
     if (ok) {
         /* Real-device build defaults to BT OFF with zero fake paired devices. */
@@ -5456,7 +5652,7 @@ int main(int argc, char **argv) {
         }
 
         hci_sync_tick(&ipc, hw.dac_fd, &g_ui, &tf_lib, &alsa_mx, &sync_st, now_ms, dt);
-        bt_sync_tick(&ipc, &g_ui, &sync_st, &bt_st);
+        bt_sync_tick(&ipc, hw.dac_fd, &g_ui, &sync_st, &bt_st, now_ms);
         if (g_ui.output_balanced != last_balanced) {
             last_balanced = g_ui.output_balanced;
             hw_dac_set_output_mode(hw.dac_fd, last_balanced, g_ui.volume,
@@ -5488,7 +5684,15 @@ int main(int argc, char **argv) {
         }
         if (g_ui.synclink_on != last_synclink) {
             last_synclink = g_ui.synclink_on;
-            fprintf(stdout, "[BT] synclink=%d (pending libbtctl.so SetSynclink struct check)\n", (int)last_synclink);
+#if !defined(M0_PLATFORM_DRYRUN)
+            {
+                char scmd[160];
+                if (bt_format_synclink_dbus_cmd(scmd, sizeof(scmd), last_synclink)) {
+                    (void)system(scmd);
+                }
+            }
+#endif
+            fprintf(stdout, "[BT] synclink=%d applied via D-Bus shanling.bluez SetSynclink\n", (int)last_synclink);
         }
         if (g_ui.clock_dirty) {
             g_ui.clock_dirty = false;

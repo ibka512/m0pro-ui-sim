@@ -158,6 +158,7 @@ typedef enum {
     M0_GEST_NONE = 0,
     M0_GEST_PENDING_LIST,
     M0_GEST_LIST_SCROLL,
+    M0_GEST_LIST_FAST_SCRUB,
     M0_GEST_FILTER_DISMISS,
     M0_GEST_PENDING_NP,
     M0_GEST_NP_DISMISS,
@@ -397,7 +398,7 @@ typedef struct {
     float sim_time;
     float wheel_last_time;
     int wheel_last_dir;
-    uint8_t wheel_burst_gear; /* 0..4 -> 1/2/4/8/16 tracks per tick on rapid spin */
+    uint8_t wheel_burst_gear; /* 0..5 -> 1/3/8/16/32/64 tracks per tick on rapid spin */
     bool np_meta_sheet_open;  /* Scheme A bottom sheet for Artist/Album jump */
     char index_letter[8];
     float index_hud_timer;

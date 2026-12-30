@@ -400,10 +400,10 @@ static void request_preview_cover(m0_ui *ui, int track_idx) {
     }
     if (ui->preview_cover_want != track_idx) {
         ui->preview_cover_want = track_idx;
-        /* Non-resetting deadline throttle: fast spinning keeps updating covers live (~10Hz cap)
-         * instead of starving until the wheel fully stops! */
+        /* Async decoding is non-blocking: use a 1-frame (16ms) deadline so browsing covers
+         * feels snappy while still coalescing bursts during rapid wheel rotation. */
         if (ui->preview_cover_timer <= 0.0f) {
-            ui->preview_cover_timer = 0.08f;
+            ui->preview_cover_timer = 0.016f;
         }
     }
 }
@@ -2985,18 +2985,20 @@ static void handle_wheel_step(m0_ui *ui, int step) {
     if (count <= 0) return;
     int dir = (step > 0) ? 1 : -1;
 
-    /* 5-gear iPod-style wheel acceleration: 1 -> 2 -> 4 -> 8 -> 16 tracks/tick; reset after 0.18s or reversal */
+    /* 6-gear iPod-style wheel acceleration tuned for M0 Pro half-turn thumb spins:
+     * 1 -> 2 -> 4 -> 12 -> 32 -> 64 tracks/tick; reset after 0.28s or reversal. */
+    static const int k_burst_table[6] = {1, 2, 4, 12, 32, 64};
     float gap = ui->sim_time - ui->wheel_last_time;
-    if (ui->wheel_last_time >= 0.0f && ui->wheel_last_dir == dir && gap > 0.0005f && gap < 0.18f) {
-        if (gap < 0.115f) {
-            if (ui->wheel_burst_gear < 4) ui->wheel_burst_gear++;
+    if (ui->wheel_last_time >= 0.0f && ui->wheel_last_dir == dir && gap > 0.0005f && gap < 0.28f) {
+        if (gap < 0.16f) {
+            if (ui->wheel_burst_gear < 5) ui->wheel_burst_gear++;
         } else {
             ui->wheel_burst_gear = 1;
         }
     } else {
         ui->wheel_burst_gear = 0;
     }
-    int burst = 1 << ui->wheel_burst_gear;
+    int burst = k_burst_table[ui->wheel_burst_gear <= 5 ? ui->wheel_burst_gear : 5];
     ui->wheel_last_time = ui->sim_time;
     ui->wheel_last_dir = dir;
 
@@ -3863,6 +3865,26 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             return;
         }
 
+        /* Right-edge fast-jump scrub bar (lists with >=12 items): instant 0%->100% jump + letter HUD */
+        {
+            int lcnt = current_list_item_count(ui);
+            if (lcnt >= 12 && ev->x >= 214.0f && ev->y >= 64.0f && ev->y <= 234.0f) {
+                float frac = clampf((ev->y - 68.0f) / 160.0f, 0.0f, 1.0f);
+                int idx = (int)floorf(frac * (float)(lcnt - 1) + 0.5f);
+                ui->list_cursor = idx;
+                clamp_list_cursor(ui);
+                m0_spring_snap(&ui->wheel_scroll_spring, (float)ui->list_cursor);
+                snprintf(ui->index_letter, sizeof(ui->index_letter), "%s", list_row_initial(ui, ui->list_cursor));
+                ui->index_hud_timer = 0.85f;
+                if (ui->reduced_motion) m0_spring_snap(&ui->index_hud_spring, 1.0f);
+                else m0_spring_set_target(&ui->index_hud_spring, 1.0f);
+                preview_list_cursor_theme(ui, false);
+                ui->gest = M0_GEST_LIST_FAST_SCRUB;
+                ui->list_hold_timer = 0.0f;
+                return;
+            }
+        }
+
         ui->gest = M0_GEST_PENDING_LIST;
         ui->wheel_drag_start_idx = ui->wheel_scroll_spring.value;
         ui->wheel_scroll_spring.active = false;
@@ -3924,7 +3946,24 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             return;
         }
 
-        if (ui->gest == M0_GEST_PENDING_LIST) {
+        if (ui->gest == M0_GEST_LIST_FAST_SCRUB) {
+            int lcnt = current_list_item_count(ui);
+            if (lcnt > 0) {
+                float frac = clampf((ev->y - 68.0f) / 160.0f, 0.0f, 1.0f);
+                int idx = (int)floorf(frac * (float)(lcnt - 1) + 0.5f);
+                if (idx != ui->list_cursor) {
+                    ui->list_cursor = idx;
+                    clamp_list_cursor(ui);
+                    m0_spring_snap(&ui->wheel_scroll_spring, (float)ui->list_cursor);
+                    preview_list_cursor_theme(ui, false);
+                }
+                snprintf(ui->index_letter, sizeof(ui->index_letter), "%s", list_row_initial(ui, ui->list_cursor));
+                ui->index_hud_timer = 0.85f;
+                if (ui->reduced_motion) m0_spring_snap(&ui->index_hud_spring, 1.0f);
+                else m0_spring_set_target(&ui->index_hud_spring, 1.0f);
+            }
+            return;
+        } else if (ui->gest == M0_GEST_PENDING_LIST) {
             if (ui->filter_mode != M0_FILTER_NONE &&
                 ui->wheel_scroll_spring.value <= 0.05f &&
                 dy > 28.0f) {
@@ -4160,6 +4199,11 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                         activate_list_row(ui, row);
                     }
                 }
+                break;
+            }
+            case M0_GEST_LIST_FAST_SCRUB: {
+                preview_list_cursor_theme(ui, false);
+                ui->index_hud_timer = 0.55f;
                 break;
             }
             case M0_GEST_LIST_SCROLL: {
@@ -4619,14 +4663,18 @@ void m0_ui_update(m0_ui *ui, float dt) {
                 transition_theme_to_target(ui, &ui->preview_cover_theme, false);
                 ui->dirty = true;
             } else {
-                int rc = load_cover_hd_to_bg(ui, dtid, ui->preview_cover, &ui->preview_cover_theme);
+                const char *dpath = m0_ui_track_path(ui, dtid);
+                int rc = (dpath && dpath[0]) ? cover_fetch(ui, dpath, ui->preview_cover, M0_COVER_SIZE) : -1;
                 if (rc == 0) {
                     ui->tab_decode_pending = true;
                     ui->tab_decode_tid = dtid;
                     cover_slot_busy = true;
                 } else if (rc > 0) {
+                    m0_theme_from_cover(ui->preview_cover, M0_COVER_SIZE, &ui->preview_cover_theme);
                     ui->preview_cover_valid = true;
                     ui->preview_cover_track = dtid;
+                    ui->bg_hd_valid = false;
+                    ui->bg_hd_track = -1;
                     ui->cover_gen++;
                     transition_theme_to_target(ui, &ui->preview_cover_theme, false);
                     ui->dirty = true;
@@ -4664,12 +4712,16 @@ void m0_ui_update(m0_ui *ui, float dt) {
                 transition_theme_to_target(ui, &ui->preview_cover_theme, false);
                 ui->dirty = true;
             } else {
-                int rc = load_cover_hd_to_bg(ui, want, ui->preview_cover, &ui->preview_cover_theme);
+                const char *ppath = m0_ui_track_path(ui, want);
+                int rc = (ppath && ppath[0]) ? cover_fetch(ui, ppath, ui->preview_cover, M0_COVER_SIZE) : -1;
                 if (rc == 0) {
                     cover_slot_busy = true;
                 } else if (rc > 0) {
+                    m0_theme_from_cover(ui->preview_cover, M0_COVER_SIZE, &ui->preview_cover_theme);
                     ui->preview_cover_valid = true;
                     ui->preview_cover_track = want;
+                    ui->bg_hd_valid = false;
+                    ui->bg_hd_track = -1;
                     ui->cover_gen++;
                     transition_theme_to_target(ui, &ui->preview_cover_theme, false);
                     ui->dirty = true;
@@ -5431,6 +5483,25 @@ static void render_list_background(m0_ui *ui, float trans_t) {
     render_status_bar(ui, bar_alpha);
     if (ui->filter_mode != M0_FILTER_NONE) {
         render_library_header(ui, pill_alpha);
+    }
+    /* Right-edge fast-jump scrub indicator for long lists (>=12 items) */
+    {
+        int lcnt = current_list_item_count(ui);
+        if (lcnt >= 12 && panel_alpha > 0.08f) {
+            bool scrubbing = (ui->gest == M0_GEST_LIST_FAST_SCRUB);
+            float track_x = (scrubbing ? 232.0f : 234.0f) + arc_shift_x;
+            float track_w = scrubbing ? 4.5f : 2.5f;
+            float track_y = 68.0f;
+            float track_h = 160.0f;
+            float frac = (lcnt > 1) ? clampf(ui->wheel_scroll_spring.value / (float)(lcnt - 1), 0.0f, 1.0f) : 0.0f;
+            float thumb_h = scrubbing ? 26.0f : 18.0f;
+            float thumb_y = track_y + frac * (track_h - thumb_h);
+            m0_gfx_fill_rrect(g, track_x, track_y, track_w, track_h, track_w * 0.5f,
+                              with_alpha(ui->theme_cur.on_surface_variant, (scrubbing ? 0.34f : 0.16f) * panel_alpha));
+            m0_gfx_fill_rrect(g, track_x, thumb_y, track_w, thumb_h, track_w * 0.5f,
+                              with_alpha(scrubbing ? ui->theme_cur.primary : ui->theme_cur.on_surface,
+                                         (scrubbing ? 0.96f : 0.55f) * panel_alpha));
+        }
     }
     render_arc_tab_pill(ui, pill_alpha, pill_shift_x);
 }
