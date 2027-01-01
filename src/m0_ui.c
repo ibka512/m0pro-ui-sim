@@ -2948,6 +2948,19 @@ static void handle_wheel_step(m0_ui *ui, int step) {
         else m0_spring_set_target(&ui->settings_prefs_spring, (float)next);
         return;
     }
+    if (ui->settings_page == M0_SET_BT) {
+        int bt_cnt = ui->bt_real_active ? ui->bt_dev_count : 3;
+        int max_scroll = (bt_cnt > 3) ? bt_cnt - 3 : 0;
+        int dir = (step > 0) ? 1 : -1;
+        int ns = ui->bt_list_scroll + dir;
+        if (ns < 0) ns = 0;
+        if (ns > max_scroll) ns = max_scroll;
+        if (ns != ui->bt_list_scroll) {
+            ui->bt_list_scroll = ns;
+            ui->dirty = true;
+        }
+        return;
+    }
     if (ui->settings_page != M0_SET_CLOSED) {
         return;
     }
@@ -3100,6 +3113,9 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->bt_dev_count = 0;
     memset(ui->bt_dev_names, 0, sizeof(ui->bt_dev_names));
     memset(ui->bt_dev_macs, 0, sizeof(ui->bt_dev_macs));
+    ui->bt_list_scroll = 0;
+    ui->bt_connecting = false;
+    ui->bt_connected = false;
     ui->usb_mode = M0_USB_STORAGE;
     ui->resume_playback = true;
     ui->boot_vol_mode = 0;
@@ -3174,6 +3190,7 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->auto_sleep_sec = 0;
     ui->idle_timer = 0.0f;
     ui->brightness = 0.92f;
+    ui->hw_backlight = false;
     ui->battery_pct = 86;
     ui->charging = false;
     ui->reduced_motion = false;
@@ -3222,7 +3239,13 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
 
 static void update_brightness_from_x(m0_ui *ui, float x) {
     float t = clampf((x - 24.0f) / (216.0f - 24.0f), 0.0f, 1.0f);
-    ui->brightness = lerpf(0.25f, 1.0f, t);
+    ui->brightness = lerpf(M0_BRIGHTNESS_MIN, 1.0f, t);
+}
+
+/* Fix 42: on the real device the PWM backlight already scales panel brightness; dimming the
+ * framebuffer as well double-dims (0.25 × 0.25 ≈ 6% = looks like a black screen). */
+static float ui_sw_dim(const m0_ui *ui) {
+    return ui->hw_backlight ? 1.0f : ui->brightness;
 }
 
 static void update_scrub_from_x(m0_ui *ui, float x, float x0, float x1) {
@@ -3669,7 +3692,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 if (ev->y < 36.0f && ev->x >= 170.0f) {
                     ui->bt_scanning = true;
                     ui->bt_scan_requested = true;
-                    ui->bt_scan_timer = 1.6f;
+                    ui->bt_scan_timer = 7.0f;
                     show_toast(ui, TR("正在扫描蓝牙设备...", "Scanning BT..."));
                 } else if (ev->y >= 38.0f && ev->y <= 68.0f) {
                     set_bt_mode(ui, (ev->x < 120.0f) ? M0_BT_TX : M0_BT_RX);
@@ -3682,17 +3705,10 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                             ui->bt_codec = (m0_bt_codec)c;
                         }
                     }
-                } else if (ev->y >= 110.0f && ev->y <= 234.0f) {
-                    int d = (int)((ev->y - 110.0f) / 41.0f);
-#if M0_ENABLE_DEMO_DATA
-                    int max_d = ui->bt_real_active ? ui->bt_dev_count : 3;
-#else
-                    int max_d = ui->bt_dev_count;
-#endif
-                    if (d >= 0 && d < max_d) {
-                        ui->bt_paired_idx = (ui->bt_paired_idx == d) ? -1 : d;
-                        ui->bt_enabled = (ui->bt_paired_idx >= 0);
-                    }
+                } else if (ev->y >= 110.0f && ev->y <= 236.0f) {
+                    /* Tap or vertical drag scrolls the device list; select happens on pointer-up tap only. */
+                    ui->gest = M0_GEST_BT_LIST;
+                    ui->wheel_aux_drag_start = (float)ui->bt_list_scroll;
                 }
             } else if (ui->settings_page == M0_SET_USB) {
                 if (ev->y >= 40.0f && ev->y <= 232.0f) {
@@ -3916,6 +3932,20 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             return;
         }
 
+        if (ui->gest == M0_GEST_BT_LIST) {
+            int bt_cnt = ui->bt_real_active ? ui->bt_dev_count : 3;
+            int max_scroll = (bt_cnt > 3) ? bt_cnt - 3 : 0;
+            float raw = ui->wheel_aux_drag_start + (ui->down_y - ev->y) / 42.0f;
+            if (raw < 0.0f) raw = 0.0f;
+            if (raw > (float)max_scroll) raw = (float)max_scroll;
+            int ns = (int)floorf(raw + 0.5f);
+            if (ns != ui->bt_list_scroll) {
+                ui->bt_list_scroll = ns;
+                ui->dirty = true;
+            }
+            return;
+        }
+
         if (ui->gest == M0_GEST_QUEUE_WHEEL) {
             if (ui->queue_count <= 0) return;
             float max_i = (float)(ui->queue_count - 1);
@@ -4070,6 +4100,33 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
         float dy = ev->y - ui->down_y;
 
         switch (ui->gest) {
+            case M0_GEST_BT_LIST: {
+                if (fabsf(dy) < 8.0f && fabsf(dx) < 8.0f) {
+                    int row = (int)((ev->y - 110.0f) / 41.0f);
+                    int d = ui->bt_list_scroll + row;
+#if M0_ENABLE_DEMO_DATA
+                    int max_d = ui->bt_real_active ? ui->bt_dev_count : 3;
+#else
+                    int max_d = ui->bt_dev_count;
+#endif
+                    if (row >= 0 && row < 3 && d >= 0 && d < max_d) {
+                        if (ui->bt_paired_idx == d) {
+                            ui->bt_paired_idx = -1;
+                            ui->bt_enabled = false;
+                            ui->bt_connecting = false;
+                            ui->bt_connected = false;
+                        } else {
+                            ui->bt_paired_idx = d;
+                            ui->bt_enabled = true;
+                            ui->bt_connecting = true;
+                            ui->bt_connected = false;
+                            show_toast(ui, TR("正在连接蓝牙设备...", "Connecting BT..."));
+                        }
+                        ui->dirty = true;
+                    }
+                }
+                break;
+            }
             case M0_GEST_SETTINGS_WHEEL: {
                 bool is_root = (ui->settings_page == M0_SET_ROOT);
                 int cnt = is_root ? 4 : 7;
@@ -6227,7 +6284,7 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
     m0_gfx_draw_utf8(g, 218.0f, 157.5f + off_y, 56.0f, br_buf, 14, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_surface, qs_t), M0_ALIGN_RIGHT);
 
-    float br_norm = clampf((ui->brightness - 0.25f) / 0.75f, 0.0f, 1.0f);
+    float br_norm = clampf((ui->brightness - M0_BRIGHTNESS_MIN) / (1.0f - M0_BRIGHTNESS_MIN), 0.0f, 1.0f);
     float sx = 22.0f, sy = 176.5f + off_y, sw = 196.0f, sh = 12.0f;
     m0_gfx_fill_rrect(g, sx, sy, sw, sh, sh * 0.5f, with_alpha(th->surface_highest, qs_t));
     float br_w = sh + (sw - sh) * br_norm;
@@ -7011,9 +7068,17 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                              TR("点右上角「扫描」搜索", "Tap Scan to search"), 12, M0_WEIGHT_REGULAR,
                              with_alpha(th->on_surface_variant, s_t), M0_ALIGN_CENTER);
         } else {
-            for (int d = 0; d < bt_cnt && d < 3; d++) {
-                float ry = 110.0f + (float)d * 42.0f;
-                bool conn = (ui->bt_enabled && ui->bt_paired_idx == d);
+            const int visible = 3;
+            int max_scroll = (bt_cnt > visible) ? bt_cnt - visible : 0;
+            if (ui->bt_list_scroll < 0) ui->bt_list_scroll = 0;
+            if (ui->bt_list_scroll > max_scroll) ui->bt_list_scroll = max_scroll;
+            for (int row = 0; row < visible; row++) {
+                int d = ui->bt_list_scroll + row;
+                if (d >= bt_cnt) break;
+                float ry = 110.0f + (float)row * 42.0f;
+                bool conn = (ui->bt_enabled && ui->bt_paired_idx == d &&
+                             (ui->bt_connected || !ui->bt_real_active));
+                bool linking = (ui->bt_enabled && ui->bt_connecting && ui->bt_paired_idx == d);
                 const char *dname = ui->bt_real_active ? ui->bt_dev_names[d]
 #if M0_ENABLE_DEMO_DATA
                                                        : g_bt_devices[d];
@@ -7021,13 +7086,23 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
                                                        : "";
 #endif
                 m0_gfx_fill_rrect(g, 10.0f + off_x, ry, 220.0f, 38.0f, 13.0f,
-                                  with_alpha(conn ? th->primary_container : th->surface_container, s_t));
+                                  with_alpha(conn ? th->primary_container
+                                                  : (linking ? th->surface_high : th->surface_container), s_t));
                 m0_icon_bluetooth(g, 24.0f + off_x, ry + 19.0f, 12.5f,
                                   with_alpha(conn ? th->primary : th->on_surface_variant, s_t));
                 m0_gfx_draw_utf8(g, 38.0f + off_x, ry + 11.0f, 128.0f, dname, 14, M0_WEIGHT_MEDIUM,
                                  with_alpha(conn ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_LEFT);
-                m0_gfx_draw_utf8(g, 220.0f + off_x, ry + 12.0f, 58.0f, conn ? TR("已连", "On") : TR("连接", "Link"), 12,
+                const char *st_txt = conn ? TR("已连", "On") : (linking ? TR("连接中", "Linking") : TR("连接", "Link"));
+                m0_gfx_draw_utf8(g, 220.0f + off_x, ry + 12.0f, 58.0f, st_txt, 12,
                                  M0_WEIGHT_SEMIBOLD, with_alpha(conn ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_RIGHT);
+            }
+            if (max_scroll > 0) {
+                const float track_y = 110.0f, track_h = 120.0f;
+                float bar_h = track_h * (float)visible / (float)bt_cnt;
+                if (bar_h < 14.0f) bar_h = 14.0f;
+                float bar_y = track_y + (track_h - bar_h) * (float)ui->bt_list_scroll / (float)max_scroll;
+                m0_gfx_fill_rrect(g, 232.0f + off_x, bar_y, 3.0f, bar_h, 1.5f,
+                                  with_alpha(th->on_surface_variant, 0.55f * s_t));
             }
         }
     } else if (pg == M0_SET_USB) {
@@ -7624,7 +7699,7 @@ static void render_np_steady_fast(m0_ui *ui) {
                           with_alpha(0xFF000000u, 0.46f), ui->marquee_phase, true);
         draw_marquee_utf8(g, 11.0f, NP_TITLE_Y, 218.0f, cur_title, 20, M0_WEIGHT_SEMIBOLD,
                           th->on_surface, ui->marquee_phase, true);
-        m0_gfx_dim_and_convert_rgb565_rect(g, 0, 21, M0_W, 48, ui->brightness);
+        m0_gfx_dim_and_convert_rgb565_rect(g, 0, 21, M0_W, 48, ui_sw_dim(ui));
     }
 
     if (!ui->reduced_motion && ui->np_fast_marquee_sub) {
@@ -7656,7 +7731,7 @@ static void render_np_steady_fast(m0_ui *ui) {
             m0_icon_chevron_right(g, sx_cx + max_sub_w * 0.5f + 7.5f, NP_TAG_Y + 8.5f, 8.0f,
                                   with_alpha(th->primary, 0.90f));
         }
-        m0_gfx_dim_and_convert_rgb565_rect(g, 0, 48, M0_W, 70, ui->brightness);
+        m0_gfx_dim_and_convert_rgb565_rect(g, 0, 48, M0_W, 70, ui_sw_dim(ui));
     }
 
     /* Restore scrubber+timestamps band [0..240) x [152..188) and cookie box [86..154) x [188..240) */
@@ -7676,8 +7751,8 @@ static void render_np_steady_fast(m0_ui *ui) {
     render_np_play_cookie(ui, NP_CTRL_CY, 1.0f);
 
     m0_gfx_reset_clip(g);
-    m0_gfx_dim_and_convert_rgb565_rect(g, 0, 152, M0_W, 188, ui->brightness);
-    m0_gfx_dim_and_convert_rgb565_rect(g, 86, 188, 154, M0_H, ui->brightness);
+    m0_gfx_dim_and_convert_rgb565_rect(g, 0, 152, M0_W, 188, ui_sw_dim(ui));
+    m0_gfx_dim_and_convert_rgb565_rect(g, 86, 188, 154, M0_H, ui_sw_dim(ui));
 }
 
 bool m0_ui_needs_redraw(const m0_ui *ui) {
@@ -7765,7 +7840,7 @@ void m0_ui_render(m0_ui *ui) {
     render_volume_hud(ui, clampf(ui->vol_spring.value, 0.0f, 1.0f));
     render_toast(ui);
 
-    m0_gfx_dim_and_convert_rgb565(g, ui->brightness);
+    m0_gfx_dim_and_convert_rgb565(g, ui_sw_dim(ui));
     if (can_fast) {
         np_fast_record_signature(ui);
     } else {
@@ -7925,7 +8000,7 @@ bool m0_ui_load_state(m0_ui *ui, const char *path) {
     ui->vol_limit = (pl.vol_limit == 60 || pl.vol_limit == 75 || pl.vol_limit == 85 || pl.vol_limit == 100)
                         ? pl.vol_limit : 100;
     ui->volume = (pl.volume < 0) ? 0 : ((pl.volume > ui->vol_limit) ? ui->vol_limit : pl.volume);
-    ui->brightness = clampf(pl.brightness, 0.25f, 1.0f);
+    ui->brightness = clampf(pl.brightness, M0_BRIGHTNESS_MIN, 1.0f);
     ui->bt_enabled = pl.bt_enabled;
 #if !M0_ENABLE_DEMO_DATA
     ui->bt_paired_idx = -1; /* populated after real bluetoothctl query */

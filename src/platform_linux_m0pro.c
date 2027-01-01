@@ -35,6 +35,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -1759,6 +1760,20 @@ static void hw_dac_set_output_mode(int dac_fd, bool balanced, int vol_0_100,
 #endif
 }
 
+/* Fix 41: mute then power the ES9219C down for standby (wake uses hw_dac_set_output_mode). */
+static void hw_dac_standby_sleep(int dac_fd) {
+#if defined(__linux__) && !defined(M0_PLATFORM_DRYRUN)
+    if (dac_fd < 0) return;
+    unsigned int mute = 1u;
+    (void)ioctl(dac_fd, M0_DAC_IOCTL_SET_MUTE, &mute);
+    unsigned int off = 0u;
+    int rc = ioctl(dac_fd, M0_DAC_IOCTL_DAC_PWR, &off);
+    fprintf(stdout, "[DAC] standby power=0 rc=%d errno=%d\n", rc, rc == 0 ? 0 : errno);
+#else
+    (void)dac_fd;
+#endif
+}
+
 /* ---- Virtual CUE Sub-Track Span Table (lives outside m0_ui -> +0 B core RAM!) ---- */
 typedef struct {
     uint16_t start_sec;
@@ -2181,7 +2196,7 @@ static void hci_sync_tick(hci_ipc_server *srv,
     }
     st->last_pos = ui->track_pos_sec;
 
-    if (ui->playing && now_ms - st->last_meter_ms >= 60ULL) {
+    if (ui->playing && !ui->screen_locked && now_ms - st->last_meter_ms >= 60ULL) {
         st->last_meter_ms = now_ms;
         if (hci_fmt_spectrum(cmd, sizeof(cmd))) (void)hci_ipc_send_cmd(srv, cmd, false);
         if (hci_fmt_uvmeter(cmd, sizeof(cmd))) (void)hci_ipc_send_cmd(srv, cmd, false);
@@ -2316,6 +2331,41 @@ static bool bt_format_synclink_dbus_cmd(char *out, size_t cap, bool on) {
     return n > 0 && (size_t)n < cap;
 }
 
+/* Fix 41 event-driven standby: active UI keeps 60 fps; locked screen uses poll() on evdev + IPC
+ * so there are zero timer wakeups while nobody touches the device (30 s safety tick), 10 Hz while
+ * playing (track position stays accurate), 6 s if a BT link needs the auto-disconnect watcher. */
+static uint64_t standby_wait_ms(bool screen_locked, bool playing, bool needs_redraw,
+                                bool bt_link, bool sleep_timer) {
+    if (!screen_locked || needs_redraw) return 16ULL;
+    if (playing) return 100ULL;
+    if (sleep_timer) return 200ULL;
+    if (bt_link) return 6000ULL;
+    return 30000ULL;
+}
+
+/* Fix 41/43: power the ES9219C down after 15 s of locked, non-playing standby (or when locked
+ * and playing only over Bluetooth Tx, where the internal DAC is unused).
+ * Fix 43: NEVER sleep while external audio is active — BT Rx (usbdacbtplay) or USB DAC mode
+ * still decode through the ES9219C; sleeping there silenced phone audio after 15 s. */
+static bool dac_standby_should_sleep(bool screen_locked, bool playing, bool bt_link,
+                                     bool ext_audio, uint64_t idle_ms) {
+    if (!screen_locked) return false;
+    if (ext_audio) return false;
+    if (playing && !bt_link) return false;
+    return idle_ms >= 15000ULL;
+}
+
+/* Fix 41: power the Bluetooth rail off after 60 s of locked standby with no active link. */
+static bool bt_should_auto_off(bool screen_locked, bool link, bool scanning, uint64_t idle_ms) {
+    return screen_locked && !link && !scanning && idle_ms >= 60000ULL;
+}
+
+/* Fix 40 BT polling cadence: 1.2 s while confirming a tap-to-connect, slower on locked screen. */
+static uint64_t bt_poll_interval_ms(bool connecting, bool screen_locked) {
+    if (connecting) return 1200ULL;
+    return screen_locked ? 6000ULL : 2500ULL;
+}
+
 typedef struct {
     bool stack_up;
     bool stack_attempted;
@@ -2328,19 +2378,26 @@ typedef struct {
     uint64_t last_poll_ms;
     bool poll_inflight;
     int disc_strikes;
+    bool scan_inflight;
+    uint64_t scan_start_ms;
+    uint64_t idle_since_ms;
 } m0_bt_sync_state;
 
 #if !defined(M0_PLATFORM_DRYRUN)
 static void bt_hw_load_devices_from_tmp(m0_ui *ui) {
     FILE *fp = fopen("/tmp/m0_bt_devs.txt", "rb");
     if (!fp) return;
-    char buf[4096];
+    char buf[8192];
     size_t got = fread(buf, 1, sizeof(buf) - 1, fp);
     fclose(fp);
     buf[got] = '\0';
-    char names[3][28];
-    char macs[3][18];
-    int cnt = bt_parse_bluetoothctl_devices(buf, names, macs, 3);
+    char sel_mac[18] = {0};
+    if (ui->bt_paired_idx >= 0 && ui->bt_paired_idx < ui->bt_dev_count) {
+        snprintf(sel_mac, sizeof(sel_mac), "%s", ui->bt_dev_macs[ui->bt_paired_idx]);
+    }
+    static char names[M0_BT_MAX_DEV][28];
+    static char macs[M0_BT_MAX_DEV][18];
+    int cnt = bt_parse_bluetoothctl_devices(buf, names, macs, M0_BT_MAX_DEV);
     fprintf(stdout, "[BT] bluetoothctl output (%zu B) -> parsed %d device(s)\n", got, cnt);
     if (cnt == 0 && got > 0) {
         size_t sn = got > 320 ? 320 : got;
@@ -2348,7 +2405,7 @@ static void bt_hw_load_devices_from_tmp(m0_ui *ui) {
     }
     ui->bt_real_active = true;
     ui->bt_dev_count = cnt;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < M0_BT_MAX_DEV; i++) {
         if (i < cnt) {
             memcpy(ui->bt_dev_names[i], names[i], sizeof(ui->bt_dev_names[i]));
             memcpy(ui->bt_dev_macs[i], macs[i], sizeof(ui->bt_dev_macs[i]));
@@ -2357,7 +2414,16 @@ static void bt_hw_load_devices_from_tmp(m0_ui *ui) {
             ui->bt_dev_macs[i][0] = '\0';
         }
     }
-    if (ui->bt_paired_idx >= cnt) ui->bt_paired_idx = -1;
+    /* Preserve the selected device across rescans (indices shift when scan results are added). */
+    ui->bt_paired_idx = -1;
+    if (sel_mac[0]) {
+        for (int i = 0; i < cnt; i++) {
+            if (strcasecmp(macs[i], sel_mac) == 0) {
+                ui->bt_paired_idx = i;
+                break;
+            }
+        }
+    }
     ui->dirty = true;
 }
 
@@ -2429,7 +2495,11 @@ static void bt_hw_stop_stack(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const h
     bt->last_paired_idx = -1;
     bt->poll_inflight = false;
     bt->disc_strikes = 0;
-    (void)ui;
+    bt->scan_inflight = false;
+    if (ui) {
+        ui->bt_connecting = false;
+        ui->bt_connected = false;
+    }
 }
 
 static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt, uint64_t now_ms) {
@@ -2465,6 +2535,8 @@ static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_sta
         bt->last_poll_ms = now_ms;
         bt->poll_inflight = false;
         bt->disc_strikes = 0;
+        ui->bt_connecting = true;
+        ui->bt_connected = false;
         fprintf(stdout, "[BT] Tx route -> %s (outputway=1 plug:bluealsa)\n", mac);
     } else {
         if (srv && srv->client_fd >= 0) {
@@ -2485,11 +2557,33 @@ static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_sta
         bt->last_poll_ms = now_ms;
         bt->poll_inflight = false;
         bt->disc_strikes = 0;
+        ui->bt_connecting = true;
+        ui->bt_connected = false;
         fprintf(stdout, "[BT] Rx route <- %s (usbdacbtplay plug:bluealsa 44100)\n", mac);
     }
 }
 
 static void bt_sync_tick(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_sync_state *st, m0_bt_sync_state *bt, uint64_t now_ms) {
+    /* Non-blocking scan completion: bluetoothctl runs in the background and touches the done file. */
+    if (bt->scan_inflight) {
+        struct stat sst;
+        bool done = (stat("/tmp/m0_bt_scan.done", &sst) == 0) ||
+                    (now_ms - bt->scan_start_ms) >= 15000ULL;
+        if (done) {
+            bt->scan_inflight = false;
+            bt_hw_load_devices_from_tmp(ui);
+            ui->bt_scanning = false;
+            ui->bt_scan_timer = 0.0f;
+            if (ui->bt_dev_count > 0) {
+                snprintf(ui->toast_text, sizeof(ui->toast_text), "发现 %d 台蓝牙设备", ui->bt_dev_count);
+            } else {
+                snprintf(ui->toast_text, sizeof(ui->toast_text), "未发现蓝牙设备");
+            }
+            ui->toast_timer = 2.0f;
+            ui->dirty = true;
+        }
+    }
+
     if (ui->bt_scan_requested) {
         ui->bt_scan_requested = false;
         if (!bt->stack_up) {
@@ -2504,35 +2598,54 @@ static void bt_sync_tick(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_s
             ui->dirty = true;
             return;
         }
-        (void)system("rm -f /tmp/m0_bt_devs.txt; "
-                     "(printf 'power on\\nagent NoInputNoOutput\\ndefault-agent\\nscan on\\n'; "
-                     "sleep 6; "
-                     "printf 'paired-devices\\ndevices\\nscan off\\nquit\\n') "
-                     "| bluetoothctl > /tmp/m0_bt_devs.txt 2>&1");
-        bt_hw_load_devices_from_tmp(ui);
-        ui->bt_scanning = false;
-        ui->bt_scan_timer = 0.0f;
-        if (ui->bt_dev_count > 0) {
-            snprintf(ui->toast_text, sizeof(ui->toast_text), "发现 %d 台蓝牙设备", ui->bt_dev_count);
-        } else {
-            snprintf(ui->toast_text, sizeof(ui->toast_text), "未发现蓝牙设备");
+        if (!bt->scan_inflight) {
+            (void)system("rm -f /tmp/m0_bt_devs.txt /tmp/m0_bt_scan.done; "
+                         "( { printf 'power on\\nagent NoInputNoOutput\\ndefault-agent\\nscan on\\n'; "
+                         "sleep 6; "
+                         "printf 'paired-devices\\ndevices\\nscan off\\nquit\\n'; } "
+                         "| bluetoothctl > /tmp/m0_bt_devs.txt 2>&1; touch /tmp/m0_bt_scan.done ) &");
+            bt->scan_inflight = true;
+            bt->scan_start_ms = now_ms;
         }
-        ui->toast_timer = 2.0f;
-        ui->dirty = true;
     }
 
-    if (!ui->bt_enabled) {
+    if (!ui->bt_enabled && !bt->scan_inflight) {
         if (bt->stack_up || bt->stack_attempted || bt->rx_running) {
             bt_hw_stop_stack(srv, dac_fd, ui, st, bt);
         }
         return;
     }
+    if (!ui->bt_enabled) return; /* scan in flight with the radio temporarily powered */
 
     if (!bt->stack_up && !bt->stack_attempted) {
         bt_hw_start_stack(dac_fd, bt);
-        if (bt->stack_up) {
+        /* Only refresh the list from paired-devices when nothing is selected; a tapped
+         * scan-only (not yet paired) device must stay selected so the connect can proceed. */
+        if (bt->stack_up && ui->bt_paired_idx < 0) {
             (void)system("printf 'paired-devices\\nquit\\n' | bluetoothctl > /tmp/m0_bt_devs.txt 2>&1");
             bt_hw_load_devices_from_tmp(ui);
+        }
+    }
+
+    /* Fix 41: locked standby with BT on but no active link -> power the BT rail off after 60 s. */
+    {
+        bool link = bt_is_valid_mac(bt->connected_mac);
+        if (ui->bt_enabled && !link && !bt->scan_inflight && !ui->bt_scanning) {
+            if (!ui->screen_locked) {
+                bt->idle_since_ms = 0;
+            } else if (bt->idle_since_ms == 0) {
+                bt->idle_since_ms = now_ms;
+            } else if (bt_should_auto_off(ui->screen_locked, link, bt->scan_inflight,
+                                          now_ms - bt->idle_since_ms)) {
+                fprintf(stdout, "[BT] locked idle 60s without link -> power off BT rail\n");
+                ui->bt_enabled = false;
+                ui->bt_connecting = false;
+                ui->bt_connected = false;
+                bt->idle_since_ms = 0;
+                ui->dirty = true;
+            }
+        } else {
+            bt->idle_since_ms = 0;
         }
     }
 
@@ -2552,6 +2665,8 @@ static void bt_sync_tick(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_s
             bt->connected_mac[0] = '\0';
             bt->poll_inflight = false;
             bt->disc_strikes = 0;
+            ui->bt_connecting = false;
+            ui->bt_connected = false;
             if (bt->rx_running) {
                 (void)system("killall -9 usbdacbtplay >/dev/null 2>&1");
                 bt->rx_running = false;
@@ -2562,13 +2677,26 @@ static void bt_sync_tick(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_s
                 if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
             }
         } else {
+            /* Switching devices: disconnect the previously linked one first. */
+            if (bt_is_valid_mac(bt->connected_mac) && ui->bt_paired_idx < ui->bt_dev_count) {
+                const char *newmac = ui->bt_dev_macs[ui->bt_paired_idx];
+                if (strcasecmp(bt->connected_mac, newmac) != 0) {
+                    char dcmd[96];
+                    snprintf(dcmd, sizeof(dcmd),
+                             "printf 'disconnect %s\\nquit\\n' | bluetoothctl >/dev/null 2>&1 &",
+                             bt->connected_mac);
+                    (void)system(dcmd);
+                }
+            }
             bt_hw_apply_route(srv, ui, st, bt, now_ms);
         }
     }
 
-    /* Non-blocking auto-disconnect watcher: poll `bluetoothctl info <MAC>` every 2.5s after 6s connect grace. */
-    if (bt->stack_up && bt_is_valid_mac(bt->connected_mac) && (now_ms - bt->connect_start_ms) >= 6000u) {
-        if (bt->poll_inflight && (now_ms - bt->last_poll_ms) >= 1000u) {
+    /* Connection-state watcher (Fix 40): confirm real Connected: yes, time out failed connects,
+     * and keep the verified Fix 38 auto-disconnect when headphones power off. */
+    if (bt->stack_up && bt_is_valid_mac(bt->connected_mac)) {
+        uint64_t elapsed = now_ms - bt->connect_start_ms;
+        if (bt->poll_inflight && (now_ms - bt->last_poll_ms) >= 1000ULL) {
             bt->poll_inflight = false;
             FILE *fp = fopen("/tmp/m0_bt_conn.txt", "rb");
             if (fp) {
@@ -2579,40 +2707,79 @@ static void bt_sync_tick(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_s
                 int cst = bt_parse_connected_status(buf);
                 if (cst == 1) {
                     bt->disc_strikes = 0;
-                } else if (cst == 0) {
-                    bt->disc_strikes++;
-                    fprintf(stdout, "[BT] poll %s -> Connected: no (strike %d/2)\n", bt->connected_mac, bt->disc_strikes);
-                    if (bt->disc_strikes >= 2) {
-                        char cmd[48];
-                        fprintf(stdout, "[BT] disconnect detected (%s) -> auto-pause & outputway=0\n", bt->connected_mac);
-                        if (bt->rx_running) {
-                            (void)system("killall -9 usbdacbtplay >/dev/null 2>&1");
-                            bt->rx_running = false;
-                        }
-                        if (srv && srv->client_fd >= 0) {
-                            if (ui->playing && hci_fmt_pause(cmd, sizeof(cmd))) (void)hci_ipc_send_cmd(srv, cmd, true);
-                            if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
-                            if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
-                        }
-                        ui->playing = false;
-                        ui->bt_paired_idx = -1;
-                        bt->last_paired_idx = -1;
-                        bt->connected_mac[0] = '\0';
-                        bt->disc_strikes = 0;
-                        snprintf(ui->toast_text, sizeof(ui->toast_text), "蓝牙耳机已断开");
-                        ui->toast_timer = 2.0f;
+                    if (!ui->bt_connected) {
+                        ui->bt_connected = true;
+                        ui->bt_connecting = false;
                         ui->dirty = true;
+                        snprintf(ui->toast_text, sizeof(ui->toast_text), "蓝牙已连接");
+                        ui->toast_timer = 1.6f;
+                        fprintf(stdout, "[BT] link confirmed -> %s Connected: yes\n", bt->connected_mac);
+                    }
+                } else if (cst == 0) {
+                    if (ui->bt_connecting) {
+                        if (elapsed >= 15000ULL) {
+                            char cmd[48];
+                            fprintf(stdout, "[BT] connect timeout after %llums -> %s\n",
+                                    (unsigned long long)elapsed, bt->connected_mac);
+                            if (bt->rx_running) {
+                                (void)system("killall -9 usbdacbtplay >/dev/null 2>&1");
+                                bt->rx_running = false;
+                            }
+                            if (srv && srv->client_fd >= 0) {
+                                if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
+                                if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
+                            }
+                            ui->bt_connecting = false;
+                            ui->bt_connected = false;
+                            ui->bt_paired_idx = -1;
+                            bt->last_paired_idx = -1;
+                            bt->connected_mac[0] = '\0';
+                            bt->disc_strikes = 0;
+                            snprintf(ui->toast_text, sizeof(ui->toast_text), "蓝牙连接失败");
+                            ui->toast_timer = 2.0f;
+                            ui->dirty = true;
+                        }
+                    } else if (ui->bt_connected) {
+                        bt->disc_strikes++;
+                        fprintf(stdout, "[BT] poll %s -> Connected: no (strike %d/2)\n", bt->connected_mac, bt->disc_strikes);
+                        if (bt->disc_strikes >= 2) {
+                            char cmd[48];
+                            fprintf(stdout, "[BT] disconnect detected (%s) -> auto-pause, outputway=0 & BT off\n", bt->connected_mac);
+                            if (bt->rx_running) {
+                                (void)system("killall -9 usbdacbtplay >/dev/null 2>&1");
+                                bt->rx_running = false;
+                            }
+                            if (srv && srv->client_fd >= 0) {
+                                if (ui->playing && hci_fmt_pause(cmd, sizeof(cmd))) (void)hci_ipc_send_cmd(srv, cmd, true);
+                                if (hci_fmt_outputway(cmd, sizeof(cmd), false)) (void)hci_ipc_send_cmd(srv, cmd, true);
+                                if (hci_fmt_softvolflag(cmd, sizeof(cmd), !st->has_hw_mixer)) (void)hci_ipc_send_cmd(srv, cmd, true);
+                            }
+                            ui->playing = false;
+                            ui->bt_paired_idx = -1;
+                            ui->bt_connected = false;
+                            ui->bt_connecting = false;
+                            ui->bt_enabled = false; /* power down BT rail to save standby battery */
+                            bt->last_paired_idx = -1;
+                            bt->connected_mac[0] = '\0';
+                            bt->disc_strikes = 0;
+                            snprintf(ui->toast_text, sizeof(ui->toast_text), "蓝牙耳机已断开");
+                            ui->toast_timer = 2.0f;
+                            ui->dirty = true;
+                        }
                     }
                 }
             }
-        } else if (!bt->poll_inflight && (now_ms - bt->last_poll_ms) >= 2500u) {
-            char qcmd[160];
-            snprintf(qcmd, sizeof(qcmd),
-                     "rm -f /tmp/m0_bt_conn.txt; (printf 'info %s\\nquit\\n' | bluetoothctl > /tmp/m0_bt_conn.txt 2>&1 &)",
-                     bt->connected_mac);
-            (void)system(qcmd);
-            bt->poll_inflight = true;
-            bt->last_poll_ms = now_ms;
+        } else if (!bt->poll_inflight) {
+            uint64_t gap = bt_poll_interval_ms(ui->bt_connecting, ui->screen_locked);
+            if (elapsed >= 1000ULL && (now_ms - bt->last_poll_ms) >= gap) {
+                char qcmd[160];
+                snprintf(qcmd, sizeof(qcmd),
+                         "rm -f /tmp/m0_bt_conn.txt; (printf 'info %s\\nquit\\n' | bluetoothctl > /tmp/m0_bt_conn.txt 2>&1 &)",
+                         bt->connected_mac);
+                (void)system(qcmd);
+                bt->poll_inflight = true;
+                bt->last_poll_ms = now_ms;
+            }
         }
     }
 }
@@ -3207,6 +3374,8 @@ static void apply_backlight(const m0_ui *ui, int *last_bl) {
     int target = ui->screen_locked ? 0 : (int)(ui->brightness * 255.0f + 0.5f);
     if (target < 0) target = 0;
     if (target > 255) target = 255;
+    /* Fix 42: hard floor while awake so the panel can never be driven to a black level. */
+    if (!ui->screen_locked && target < 48) target = 48;
     if (target == *last_bl) return;
     if (write_sysfs_int(M0_SYS_BACKLIGHT, target)) {
         *last_bl = target;
@@ -3324,6 +3493,60 @@ static void hw_open_inputs(linux_hw *hw) {
         hw->ev_nums[hw->ev_count] = i;
         hw->ev_fds[hw->ev_count++] = fd;
     }
+}
+
+static void apply_panel_blank(linux_hw *hw, bool blank, int *last_blank) {
+    if (!hw || hw->fb_fd < 0 || !last_blank) return;
+    if (*last_blank == 2) return; /* FBIOBLANK unsupported on this driver */
+    int want = blank ? 1 : 0;
+    if (*last_blank == want) return;
+    int arg = blank ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK;
+    int rc = ioctl(hw->fb_fd, FBIOBLANK, arg);
+    if (rc == 0) {
+        *last_blank = want;
+        fprintf(stdout, "[FB] panel %s (FBIOBLANK=%d)\n", blank ? "POWERDOWN" : "UNBLANK", arg);
+    } else {
+        *last_blank = 2;
+        fprintf(stdout, "[FB] FBIOBLANK not supported rc=%d errno=%d -> backlight-only sleep\n",
+                rc, errno);
+    }
+}
+
+/* Fix 41 diagnostics: utime+stime ticks of a process found by /proc/<pid>/comm (hciplayer idle CPU). */
+static long proc_pid_cpu_ticks(const char *comm_name) {
+    DIR *d = opendir("/proc");
+    if (!d) return -1;
+    struct dirent *de;
+    char path[64], buf[512], comm[32];
+    while ((de = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        snprintf(path, sizeof(path), "/proc/%s/stat", de->d_name);
+        FILE *fp = fopen(path, "rb");
+        if (!fp) continue;
+        size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+        fclose(fp);
+        buf[n] = '\0';
+        char *lp = strchr(buf, '(');
+        char *rp = strrchr(buf, ')');
+        if (!lp || !rp || rp <= lp) continue;
+        size_t cl = (size_t)(rp - lp - 1);
+        if (cl >= sizeof(comm)) cl = sizeof(comm) - 1;
+        memcpy(comm, lp + 1, cl);
+        comm[cl] = '\0';
+        if (strcmp(comm, comm_name) == 0) {
+            /* After ") " come state(field 3), ppid(4) ... utime(14), stime(15). */
+            char *p = rp + 2;
+            long vals[16];
+            int idx = 0;
+            char *tok = strtok(p, " ");
+            while (tok && idx < 16) { vals[idx++] = atol(tok); tok = strtok(NULL, " "); }
+            long ticks = (idx > 12) ? (vals[11] + vals[12]) : -1;
+            closedir(d);
+            return ticks;
+        }
+    }
+    closedir(d);
+    return -1;
 }
 
 static uint32_t fb565_quick_hash_rows(const uint16_t *fb565, int y0, int y1) {
@@ -4380,6 +4603,141 @@ static bool test_bt_hw_wiring(m0_font_provider font) {
     return ok;
 }
 
+/* Fix 40: scrollable 16-device BT list, honest connecting/connected state, standby sleep policy. */
+static bool test_fix40_bt_ui_and_standby(m0_font_provider font) {
+    bool ok = (bt_poll_interval_ms(true, false) == 1200ULL) &&
+              (bt_poll_interval_ms(true, true) == 1200ULL) &&
+              (bt_poll_interval_ms(false, false) == 2500ULL) &&
+              (bt_poll_interval_ms(false, true) == 6000ULL);
+    if (ok) {
+        char sample[1024];
+        size_t off = 0;
+        for (int i = 0; i < 6; i++) {
+            int n = snprintf(sample + off, sizeof(sample) - off,
+                             "Device AA:BB:CC:DD:EE:%02X Headphone %d\n", i, i);
+            if (n <= 0 || off + (size_t)n >= sizeof(sample)) { ok = false; break; }
+            off += (size_t)n;
+        }
+        char names[M0_BT_MAX_DEV][28], macs[M0_BT_MAX_DEV][18];
+        int cnt = ok ? bt_parse_bluetoothctl_devices(sample, names, macs, M0_BT_MAX_DEV) : 0;
+        ok = ok && cnt == 6 && strcmp(macs[5], "AA:BB:CC:DD:EE:05") == 0;
+    }
+    if (ok) {
+        m0_ui_init(&g_ui, font);
+        g_ui.bt_real_active = true;
+        g_ui.bt_dev_count = 6;
+        for (int i = 0; i < 6; i++) {
+            snprintf(g_ui.bt_dev_names[i], sizeof(g_ui.bt_dev_names[i]), "BT Device %d", i);
+            snprintf(g_ui.bt_dev_macs[i], sizeof(g_ui.bt_dev_macs[i]), "AA:BB:CC:DD:EE:%02X", i);
+        }
+        g_ui.settings_page = M0_SET_BT;
+        m0_spring_snap(&g_ui.settings_spring, 1.0f);
+        g_ui.bt_list_scroll = 0;
+        g_ui.bt_paired_idx = -1;
+        g_ui.bt_enabled = false;
+        g_ui.bt_connecting = false;
+        g_ui.bt_connected = false;
+
+        /* Wheel scrolls the 6-device list (max_scroll = 3). */
+        m0_input_event wh = {M0_IN_WHEEL, 0, 0, 1, M0_KEY_NONE};
+        m0_ui_handle_input(&g_ui, &wh, 0.016f);
+        ok = ok && (g_ui.bt_list_scroll == 1);
+
+        /* Drag up by two rows scrolls to the bottom without selecting anything. */
+        m0_input_event d0 = {M0_IN_POINTER_DOWN, 120.0f, 220.0f, 0, M0_KEY_NONE};
+        m0_input_event mv = {M0_IN_POINTER_MOVE, 120.0f, 136.0f, 0, M0_KEY_NONE};
+        m0_input_event u0 = {M0_IN_POINTER_UP, 120.0f, 136.0f, 0, M0_KEY_NONE};
+        m0_ui_handle_input(&g_ui, &d0, 0.016f);
+        m0_ui_handle_input(&g_ui, &mv, 0.016f);
+        m0_ui_handle_input(&g_ui, &u0, 0.016f);
+        ok = ok && (g_ui.bt_list_scroll == 3) && (g_ui.bt_paired_idx == -1);
+
+        /* Tap visible row 2 (device index scroll+2 = 5): must show connecting, NOT connected. */
+        float ty = 110.0f + 2.0f * 42.0f + 15.0f;
+        m0_input_event d1 = {M0_IN_POINTER_DOWN, 120.0f, ty, 0, M0_KEY_NONE};
+        m0_input_event u1 = {M0_IN_POINTER_UP, 120.0f, ty, 0, M0_KEY_NONE};
+        m0_ui_handle_input(&g_ui, &d1, 0.016f);
+        m0_ui_handle_input(&g_ui, &u1, 0.016f);
+        ok = ok && (g_ui.bt_paired_idx == 5) && g_ui.bt_enabled &&
+             g_ui.bt_connecting && !g_ui.bt_connected;
+
+        /* Render connecting + connected states (must not crash) then tap again to disconnect. */
+        m0_ui_render(&g_ui);
+        g_ui.bt_connecting = false;
+        g_ui.bt_connected = true;
+        m0_ui_render(&g_ui);
+        m0_ui_handle_input(&g_ui, &d1, 0.016f);
+        m0_ui_handle_input(&g_ui, &u1, 0.016f);
+        ok = ok && (g_ui.bt_paired_idx == -1) && !g_ui.bt_enabled &&
+             !g_ui.bt_connecting && !g_ui.bt_connected;
+    }
+    return ok;
+}
+
+/* Fix 41: event-driven standby (poll), panel blank, DAC/Bluetooth standby power-off policies. */
+static bool test_fix41_standby_power(void) {
+    return (standby_wait_ms(false, false, false, false, false) == 16ULL) &&
+           (standby_wait_ms(false, true, true, true, true) == 16ULL) &&
+           (standby_wait_ms(true, true, false, false, false) == 100ULL) &&
+           (standby_wait_ms(true, false, true, false, false) == 16ULL) &&
+           (standby_wait_ms(true, false, false, true, false) == 6000ULL) &&
+           (standby_wait_ms(true, false, false, false, true) == 200ULL) &&
+           (standby_wait_ms(true, false, false, false, false) == 30000ULL) &&
+           !dac_standby_should_sleep(false, false, false, false, 999999ULL) &&
+           !dac_standby_should_sleep(true, true, false, false, 999999ULL) &&
+           dac_standby_should_sleep(true, false, false, false, 15000ULL) &&
+           dac_standby_should_sleep(true, true, true, false, 15000ULL) &&
+           !dac_standby_should_sleep(true, false, false, false, 14999ULL) &&
+           !dac_standby_should_sleep(true, false, true, true, 999999ULL) &&   /* Fix 43: BT Rx active */
+           !dac_standby_should_sleep(true, false, false, true, 999999ULL) &&  /* Fix 43: USB DAC active */
+           !dac_standby_should_sleep(true, true, true, true, 999999ULL) &&
+           !bt_should_auto_off(false, false, false, 999999ULL) &&
+           !bt_should_auto_off(true, true, false, 999999ULL) &&
+           !bt_should_auto_off(true, false, true, 999999ULL) &&
+           bt_should_auto_off(true, false, false, 60000ULL) &&
+           !bt_should_auto_off(true, false, false, 59999ULL);
+}
+
+/* Fix 42: brightness slider floor + no software double-dim on device. */
+static bool test_fix42_brightness_floor(m0_font_provider font) {
+    m0_ui_init(&g_ui, font);
+    m0_spring_snap(&g_ui.qs_spring, 1.0f);
+    m0_input_event dn = {M0_IN_POINTER_DOWN, 12.0f, 170.0f, 0, M0_KEY_NONE};
+    m0_ui_handle_input(&g_ui, &dn, 0.016f);
+    bool ok = (g_ui.brightness >= M0_BRIGHTNESS_MIN - 0.0001f) &&
+              (g_ui.brightness <= M0_BRIGHTNESS_MIN + 0.01f) &&
+              (M0_BRIGHTNESS_MIN >= 0.30f);
+    m0_input_event up = {M0_IN_POINTER_UP, 12.0f, 170.0f, 0, M0_KEY_NONE};
+    m0_ui_handle_input(&g_ui, &up, 0.016f);
+    m0_spring_snap(&g_ui.qs_spring, 0.0f);
+
+    static uint16_t snap_a[M0_W * M0_H];
+    static uint16_t snap_b[M0_W * M0_H];
+    /* Device mode: changing brightness must NOT alter the framebuffer (backlight does the dimming). */
+    if (ok) {
+        m0_ui_init(&g_ui, font);
+        g_ui.hw_backlight = true;
+        g_ui.brightness = M0_BRIGHTNESS_MIN;
+        m0_ui_render(&g_ui);
+        memcpy(snap_a, g_ui.gfx.fb565, sizeof(snap_a));
+        g_ui.brightness = 1.0f;
+        m0_ui_render(&g_ui);
+        ok = (memcmp(snap_a, g_ui.gfx.fb565, sizeof(snap_a)) == 0);
+    }
+    /* Simulator mode: software dim still works (0.35 vs 1.0 must differ). */
+    if (ok) {
+        m0_ui_init(&g_ui, font);
+        g_ui.hw_backlight = false;
+        g_ui.brightness = M0_BRIGHTNESS_MIN;
+        m0_ui_render(&g_ui);
+        memcpy(snap_b, g_ui.gfx.fb565, sizeof(snap_b));
+        g_ui.brightness = 1.0f;
+        m0_ui_render(&g_ui);
+        ok = (memcmp(snap_b, g_ui.gfx.fb565, sizeof(snap_b)) != 0);
+    }
+    return ok;
+}
+
 static int run_self_test(const char *font_path) {
     if (!m0_spring_self_check() || !m0_theme_self_check() || !m0_lyrics_tag_self_check()) {
         fprintf(stderr, "ERROR: core self-check failed\n");
@@ -5400,25 +5758,31 @@ static int run_self_test(const char *font_path) {
     bool cue_expand_ok = test_cue_expand_library(font);
     /* Verify Fix 33 perf hotpath, zero-ghosting partial redraw, lock idle skip & cover dedup */
     bool fix33_ok = test_fix33_perf(font);
+    /* Verify Fix 40 scrollable BT list, honest connect state & standby sleep policy */
+    bool fix40_ok = test_fix40_bt_ui_and_standby(font);
+    /* Verify Fix 41 event-driven standby, panel blank, DAC/BT standby power-off policies */
+    bool fix41_ok = test_fix41_standby_power();
+    /* Verify Fix 42 brightness floor + no double dim on device */
+    bool fix42_ok = test_fix42_brightness_floor(font);
 
     /* Verify UI core memory strictly < 1.50 MB */
     bool mem_ok = (m0_ui_core_memory_bytes() < (size_t)(1.50 * 1024.0 * 1024.0));
 
     if (scan_cnt != 3 || !sort_ok || !cache_ok || !fmt_ok || !audio_hw_ok || !gapless_ipc_ok || !boot_pol_ok ||
         !m3u_ok || !gbk_reader_ok || !pwr_dedupe_ok || !tag_cat_ok || !rotary_ok || !no_demo_ok || !state_fav_ok ||
-        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !fix33_ok || !mem_ok) {
-        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d f33=%d mem=%d)\n",
+        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !fix33_ok || !fix40_ok || !fix41_ok || !fix42_ok || !mem_ok) {
+        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d f33=%d f40=%d f41=%d f42=%d mem=%d)\n",
                 scan_cnt, (int)sort_ok, (int)cache_ok, (int)fmt_ok, (int)audio_hw_ok,
                 (int)gapless_ipc_ok, (int)boot_pol_ok, (int)m3u_ok, (int)gbk_reader_ok,
                 (int)pwr_dedupe_ok, (int)tag_cat_ok,
                 (int)rotary_ok, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
                 (int)no_demo_ok, (int)state_fav_ok, (int)folder_create_ok, (int)no_cutoff_ok,
-                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)fix33_ok, (int)mem_ok);
+                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)fix33_ok, (int)fix40_ok, (int)fix41_ok, (int)fix42_ok, (int)mem_ok);
         m0_platform_ft_font_shutdown();
         return 1;
     }
 
-    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | fix33-perf=OK | mem=%.2fMB\n",
+    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | fix33-perf=OK | fix40=OK | fix41=OK | fix42=OK | mem=%.2fMB\n",
            nonzero_total, px565, scan_cnt, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
            (double)m0_ui_core_memory_bytes() / (1024.0 * 1024.0));
 
@@ -5542,6 +5906,8 @@ int main(int argc, char **argv) {
         fprintf(stdout, "[TF] Loaded %d real tracks into UI library\n", loaded);
     }
     bool loaded_state = m0_ui_load_state(&g_ui, state_path);
+    /* Fix 42: on device the PWM backlight is the only brightness dimmer (no software double-dim). */
+    g_ui.hw_backlight = true;
     g_ui.volume = m0_apply_boot_vol_policy(loaded_state, g_ui.volume, g_ui.vol_limit, g_ui.boot_vol_mode);
     m0_apply_boot_resume_policy(&g_ui, tf_cnt, loaded_state);
     fprintf(stdout, "[BOOT] vol_mode=%d -> vol=%d%% (limit=%d%%) | resume=%d -> playing=%d pos=%.1fs\n",
@@ -5604,13 +5970,21 @@ int main(int argc, char **argv) {
     uint64_t perf_win_ms = last_ms;
     uint32_t perf_frames = 0, perf_skipped = 0;
     uint64_t perf_sum_ms = 0, perf_max_ms = 0;
+    int last_blank = 0;
+    bool prev_locked = g_ui.screen_locked;
+    bool dac_on = true;
+    uint64_t dac_idle_since_ms = 0;
+    uint64_t lock_started_ms = 0;
+    uint32_t lock_loops = 0;
+    long lock_hci_ticks = -1;
 
     while (g_running) {
         uint64_t now_ms = monotonic_ms();
         float dt = (float)(now_ms - last_ms) / 1000.0f;
         last_ms = now_ms;
         if (dt <= 0.0f) dt = 1.0f / 60.0f;
-        if (dt > 0.05f) dt = 0.05f;
+        float dt_cap = g_ui.screen_locked ? 0.25f : 0.05f;
+        if (dt > dt_cap) dt = dt_cap;
 
         if (g_ui.lib_rescan_requested) {
             g_ui.lib_rescan_requested = false;
@@ -5637,7 +6011,32 @@ int main(int argc, char **argv) {
         }
         hci_ipc_poll(&ipc);
         hw_poll_inputs(&hw, &g_ui, dt);
+        /* Waking from a long locked poll: keep the first unlocked animation step small. */
+        if (!g_ui.screen_locked && dt > 0.05f) dt = 0.05f;
         m0_ui_update(&g_ui, dt);
+
+        /* Fix 41: lock/unlock diagnostics only (no periodic TF-card log writes during standby). */
+        if (!prev_locked && g_ui.screen_locked) {
+            lock_started_ms = now_ms;
+            lock_loops = 0;
+            lock_hci_ticks = proc_pid_cpu_ticks("hciplayer");
+            fprintf(stdout, "[PWR] locked: bat=%d%% hci_cpu_ticks=%ld\n", g_ui.battery_pct, lock_hci_ticks);
+        } else if (prev_locked && !g_ui.screen_locked) {
+            uint64_t dur = lock_started_ms ? (now_ms - lock_started_ms) : 0;
+            double rate = dur ? ((double)lock_loops * 1000.0 / (double)dur) : 0.0;
+            long t1 = proc_pid_cpu_ticks("hciplayer");
+            long dtk = (t1 >= 0 && lock_hci_ticks >= 0) ? (t1 - lock_hci_ticks) : -1;
+            fprintf(stdout, "[PWR] unlocked after %llums: loops=%u (%.2f/s) bat=%d%% hci_cpu_ticks=%ld\n",
+                    (unsigned long long)dur, lock_loops, rate, g_ui.battery_pct, dtk);
+            lock_started_ms = 0;
+            lock_loops = 0;
+            lock_hci_ticks = -1;
+            last_clk_ms = 0;   /* refresh clock + battery immediately on wake */
+            last_bat_ms = 0;
+        }
+        if (g_ui.screen_locked) lock_loops++;
+        prev_locked = g_ui.screen_locked;
+
         if (first_frame || m0_ui_needs_redraw(&g_ui)) {
             uint64_t r0 = monotonic_ms();
             m0_ui_render(&g_ui);
@@ -5649,6 +6048,32 @@ int main(int argc, char **argv) {
             first_frame = false;
         } else {
             perf_skipped++;
+        }
+
+        /* Fix 41/43: power the ES9219C down after 15 s locked standby; never while external audio
+         * (Bluetooth Rx usbdacbtplay or USB DAC) still decodes through the DAC. */
+        {
+            bool bt_link = bt_is_valid_mac(bt_st.connected_mac);
+            bool ext_audio = bt_st.rx_running || (bt_link && g_ui.bt_mode == M0_BT_RX) ||
+                             (g_ui.usb_mode == M0_USB_DAC);
+            bool need_dac = !g_ui.screen_locked || (g_ui.playing && !bt_link) || ext_audio;
+            if (need_dac) {
+                if (!dac_on) {
+                    hw_dac_set_output_mode(hw.dac_fd, g_ui.output_balanced, g_ui.volume,
+                                           g_ui.high_gain, g_ui.dac_filter, g_ui.lr_balance);
+                    dac_on = true;
+                }
+                dac_idle_since_ms = 0;
+            } else if (dac_on) {
+                if (dac_idle_since_ms == 0) {
+                    dac_idle_since_ms = now_ms;
+                } else if (dac_standby_should_sleep(true, g_ui.playing, bt_link, ext_audio,
+                                                    now_ms - dac_idle_since_ms)) {
+                    hw_dac_standby_sleep(hw.dac_fd);
+                    dac_on = false;
+                    dac_idle_since_ms = 0;
+                }
+            }
         }
 
         hci_sync_tick(&ipc, hw.dac_fd, &g_ui, &tf_lib, &alsa_mx, &sync_st, now_ms, dt);
@@ -5713,7 +6138,7 @@ int main(int argc, char **argv) {
             if (lt && (lt->tm_hour != g_ui.clock_hour || lt->tm_min != g_ui.clock_min)) {
                 g_ui.clock_hour = lt->tm_hour;
                 g_ui.clock_min = lt->tm_min;
-                g_ui.dirty = true;
+                if (!g_ui.screen_locked) g_ui.dirty = true;
             }
         }
         if (g_ui.sleep_poweroff_req) {
@@ -5727,17 +6152,34 @@ int main(int argc, char **argv) {
             (void)system("sync && reboot");
             g_running = 0;
         }
-        apply_backlight(&g_ui, &last_bl);
-        if (now_ms - last_bat_ms >= 5000ULL) {
+        /* Fix 41: backlight off first, then sleep the panel itself; wake order reversed. */
+        if (g_ui.screen_locked) {
+            apply_backlight(&g_ui, &last_bl);
+            apply_panel_blank(&hw, true, &last_blank);
+        } else {
+            apply_panel_blank(&hw, false, &last_blank);
+            apply_backlight(&g_ui, &last_bl);
+        }
+        uint64_t bat_interval = g_ui.screen_locked ? 60000ULL : 5000ULL;
+        if (now_ms - last_bat_ms >= bat_interval) {
             last_bat_ms = now_ms;
             poll_battery_status(&g_ui);
             if (g_ui.battery_pct != last_bat_pct || g_ui.charging != last_chg) {
                 last_bat_pct = g_ui.battery_pct;
                 last_chg = g_ui.charging;
-                g_ui.dirty = true;
+                if (!g_ui.screen_locked) g_ui.dirty = true;
             }
         }
-        if (now_ms - perf_win_ms >= 3000ULL && (perf_frames > 0 || perf_skipped > 0)) {
+        /* Fix 41: no TF-card writes while locked (perf counters just roll over silently). */
+        if (g_ui.screen_locked) {
+            if (now_ms - perf_win_ms >= 15000ULL) {
+                perf_win_ms = now_ms;
+                perf_frames = 0;
+                perf_skipped = 0;
+                perf_sum_ms = 0;
+                perf_max_ms = 0;
+            }
+        } else if (now_ms - perf_win_ms >= 3000ULL && (perf_frames > 0 || perf_skipped > 0)) {
             double win_s = (double)(now_ms - perf_win_ms) / 1000.0;
             double avg = (perf_frames > 0) ? ((double)perf_sum_ms / (double)perf_frames) : 0.0;
             fprintf(stdout, "[Perf] fps=%.1f frames=%u skipped=%u avg=%.2fms max=%llums\n",
@@ -5750,11 +6192,41 @@ int main(int argc, char **argv) {
             perf_max_ms = 0;
         }
 
-        /* Cap at ~60 fps to save X1000E single-core CPU */
+        /* Fix 41: event-driven sleep via poll() on evdev + IPC; zero timer wakeups in locked idle. */
+        uint64_t target_ms = standby_wait_ms(g_ui.screen_locked, g_ui.playing,
+                                             m0_ui_needs_redraw(&g_ui),
+                                             bt_is_valid_mac(bt_st.connected_mac),
+                                             g_ui.sleep_remain_sec > 0.0f);
         uint64_t spent = monotonic_ms() - now_ms;
-        if (spent < 16ULL) {
-            struct timespec nap = {0, (long)((16ULL - spent) * 1000000ULL)};
-            (void)nanosleep(&nap, NULL);
+        if (spent < target_ms) {
+            uint64_t remain = target_ms - spent;
+            if (remain > 60000ULL) remain = 60000ULL;
+            struct pollfd pfds[1 + M0_MAX_EVENT_FDS + 2];
+            nfds_t nfds = 0;
+            for (int i = 0; i < hw.ev_count; i++) {
+                pfds[nfds].fd = hw.ev_fds[i];
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            if (ipc.listen_fd >= 0) {
+                pfds[nfds].fd = ipc.listen_fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            if (ipc.client_fd >= 0) {
+                pfds[nfds].fd = ipc.client_fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            if (nfds > 0) {
+                (void)poll(pfds, nfds, (int)remain);
+            } else {
+                struct timespec nap = {0, (long)(remain * 1000000ULL)};
+                (void)nanosleep(&nap, NULL);
+            }
         }
     }
 
@@ -5778,6 +6250,7 @@ int main(int argc, char **argv) {
     (void)alsa_mixer_init;
     (void)poll_battery_status;
     (void)hw_dac_set_output_mode;
+    (void)hw_dac_standby_sleep;
     (void)apply_backlight;
     (void)pick_state_path;
     (void)pick_lib_cache_path;

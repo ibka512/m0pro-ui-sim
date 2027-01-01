@@ -19,6 +19,8 @@
 #define M0_QTHUMB_SIZE     52
 #define M0_READER_MAX_BOOKS 8
 #define M0_REAL_MAX_GROUPS 4096
+#define M0_BT_MAX_DEV      16
+#define M0_BRIGHTNESS_MIN  0.35f  /* Fix 42: floor so the slider can never make the screen black */
 
 typedef struct {
     int track_count;
@@ -176,7 +178,8 @@ typedef enum {
     M0_GEST_EDGE_BACK,
     M0_GEST_RDR_CHAPS,
     M0_GEST_SETTINGS_WHEEL,
-    M0_GEST_QUEUE_WHEEL
+    M0_GEST_QUEUE_WHEEL,
+    M0_GEST_BT_LIST
 } m0_gesture_state;
 
 typedef struct {
@@ -326,14 +329,17 @@ typedef struct {
     bool gapless;
     m0_bt_mode bt_mode;
     m0_bt_codec bt_codec;
-    int bt_paired_idx;    /* -1 or 0..2 */
+    int bt_paired_idx;    /* -1 or 0..M0_BT_MAX_DEV-1 */
     bool bt_scanning;
     float bt_scan_timer;
     bool bt_scan_requested;
     bool bt_real_active;
     int bt_dev_count;
-    char bt_dev_names[3][28];
-    char bt_dev_macs[3][18];
+    char bt_dev_names[M0_BT_MAX_DEV][28];
+    char bt_dev_macs[M0_BT_MAX_DEV][18];
+    int bt_list_scroll;   /* first visible row in the scrollable BT device list */
+    bool bt_connecting;   /* tapped, waiting for real link confirmation */
+    bool bt_connected;    /* verified Connected: yes from bluetoothctl info */
     m0_usb_mode usb_mode;
     bool resume_playback;
     int boot_vol_mode;    /* 0=记住上次, 1=固定 30%, 2=固定 50% */
@@ -417,7 +423,8 @@ typedef struct {
     float sleep_remain_sec; /* real countdown seconds (Round 16) */
     int auto_sleep_sec;   /* 0 = Always On, 30 / 60 / 120 sec */
     float idle_timer;     /* seconds since last user input while unlocked */
-    float brightness;     /* 0.25..1.00 */
+    float brightness;     /* M0_BRIGHTNESS_MIN..1.00 */
+    bool hw_backlight;    /* true on device: platform backlight does the dimming, no software dim */
     int battery_pct;
     bool charging;
     bool reduced_motion;
