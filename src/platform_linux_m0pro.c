@@ -2305,6 +2305,89 @@ static int bt_parse_connected_status(const char *text) {
     return -1;
 }
 
+/* Fix 44: parse AVRCP absolute volume (0..127) from a dbus-send reply. Handles both the typed
+ * form ("variant uint16 87") and the literal form ("87"). Returns -1 when absent. */
+static int bt_parse_avrcp_volume(const char *text) {
+    if (!text) return -1;
+    const char *u = strstr(text, "uint16");
+    if (u) {
+        const char *p = u + strlen("uint16");
+        while (*p == ' ' || *p == '\t') p++;
+        if (isdigit((unsigned char)*p)) return atoi(p);
+        return -1;
+    }
+    const char *line = text;
+    while (line && *line) {
+        const char *eol = strchr(line, '\n');
+        size_t len = eol ? (size_t)(eol - line) : strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t')) len--;
+        size_t off = 0;
+        while (off < len && (line[off] == ' ' || line[off] == '\t')) off++;
+        if (off < len) {
+            size_t n = len - off;
+            bool digits = n > 0 && n <= 3;
+            for (size_t i = off; digits && i < off + n; i++) {
+                if (!isdigit((unsigned char)line[i])) digits = false;
+            }
+            if (digits) {
+                char tmp[8];
+                memcpy(tmp, line + off, n);
+                tmp[n] = '\0';
+                return atoi(tmp);
+            }
+        }
+        line = eol ? eol + 1 : NULL;
+    }
+    return -1;
+}
+
+/* Fix 44: find the BlueZ MediaTransport1 object path for our MAC from GetManagedObjects output
+ * (works for both typed "object path \"...\"" and literal "/org/bluez/..." reply forms). */
+static bool bt_parse_transport_path(const char *text, const char *mac, char *out, size_t cap) {
+    if (!text || !mac || !out || cap < 16) return false;
+    char frag[32];
+    snprintf(frag, sizeof(frag), "dev_%s", mac);
+    for (char *c = frag; *c; c++) {
+        if (*c == ':') *c = '_';
+    }
+    char last_path[128] = "";
+    const char *line = text;
+    while (line && *line) {
+        const char *eol = strchr(line, '\n');
+        size_t len = eol ? (size_t)(eol - line) : strlen(line);
+        char buf[256];
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        memcpy(buf, line, len);
+        buf[len] = '\0';
+        const char *op = strstr(buf, "object path \"");
+        if (op) {
+            const char *start = op + strlen("object path \"");
+            const char *q = strchr(start, '"');
+            if (q && q > start && (size_t)(q - start) < sizeof(last_path)) {
+                memcpy(last_path, start, (size_t)(q - start));
+                last_path[q - start] = '\0';
+            }
+        } else {
+            const char *s = buf;
+            while (*s == ' ' || *s == '\t') s++;
+            if (strncmp(s, "/org/bluez/", 11) == 0) {
+                const char *endp = s;
+                while (*endp && *endp != ' ' && *endp != '\t' && *endp != '"') endp++;
+                if ((size_t)(endp - s) < sizeof(last_path)) {
+                    memcpy(last_path, s, (size_t)(endp - s));
+                    last_path[endp - s] = '\0';
+                }
+            }
+        }
+        if (strstr(buf, "MediaTransport1") && last_path[0] && strstr(last_path, frag)) {
+            snprintf(out, cap, "%s", last_path);
+            return true;
+        }
+        line = eol ? eol + 1 : NULL;
+    }
+    return false;
+}
+
 static bool bt_format_codec_dbus_cmd(char *out, size_t cap, int codec_idx) {
     if (!out || cap < 120) return false;
     /* Endpoints confirmed from stock /usr/lib/libbtctl.so:
@@ -2381,9 +2464,28 @@ typedef struct {
     bool scan_inflight;
     uint64_t scan_start_ms;
     uint64_t idle_since_ms;
+    bool objs_inflight;
+    uint64_t objs_start_ms;
+    int objs_tries;
+    char vol_path[128];
+    bool vol_path_ok;
+    int last_avrcp_vol;
+    bool vol_inflight;
+    uint64_t last_vol_ms;
 } m0_bt_sync_state;
 
 #if !defined(M0_PLATFORM_DRYRUN)
+/* Fix 44: AVRCP (phone-side) volume tracking state resets per connection. */
+static void bt_avrcp_reset(m0_bt_sync_state *bt) {
+    bt->objs_inflight = false;
+    bt->objs_start_ms = 0;
+    bt->objs_tries = 0;
+    bt->vol_path[0] = '\0';
+    bt->vol_path_ok = false;
+    bt->last_avrcp_vol = -1;
+    bt->vol_inflight = false;
+    bt->last_vol_ms = 0;
+}
 static void bt_hw_load_devices_from_tmp(m0_ui *ui) {
     FILE *fp = fopen("/tmp/m0_bt_devs.txt", "rb");
     if (!fp) return;
@@ -2496,6 +2598,7 @@ static void bt_hw_stop_stack(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const h
     bt->poll_inflight = false;
     bt->disc_strikes = 0;
     bt->scan_inflight = false;
+    bt_avrcp_reset(bt);
     if (ui) {
         ui->bt_connecting = false;
         ui->bt_connected = false;
@@ -2535,6 +2638,7 @@ static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_sta
         bt->last_poll_ms = now_ms;
         bt->poll_inflight = false;
         bt->disc_strikes = 0;
+        bt_avrcp_reset(bt);
         ui->bt_connecting = true;
         ui->bt_connected = false;
         fprintf(stdout, "[BT] Tx route -> %s (outputway=1 plug:bluealsa)\n", mac);
@@ -2557,6 +2661,7 @@ static void bt_hw_apply_route(hci_ipc_server *srv, m0_ui *ui, const hci_sync_sta
         bt->last_poll_ms = now_ms;
         bt->poll_inflight = false;
         bt->disc_strikes = 0;
+        bt_avrcp_reset(bt);
         ui->bt_connecting = true;
         ui->bt_connected = false;
         fprintf(stdout, "[BT] Rx route <- %s (usbdacbtplay plug:bluealsa 44100)\n", mac);
@@ -2715,6 +2820,18 @@ static void bt_sync_tick(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_s
                         ui->toast_timer = 1.6f;
                         fprintf(stdout, "[BT] link confirmed -> %s Connected: yes\n", bt->connected_mac);
                     }
+                    /* Fix 44: locate the BlueZ MediaTransport1 object once so phone-side
+                     * (AVRCP absolute) volume can be polled and applied while connected. */
+                    if (!bt->vol_path_ok && !bt->objs_inflight && bt->objs_tries < 3) {
+                        (void)system("rm -f /tmp/m0_bt_objs.txt; (dbus-send --system --print-reply "
+                                     "--dest=org.bluez / "
+                                     "org.freedesktop.DBus.ObjectManager.GetManagedObjects 2>/dev/null "
+                                     "| grep -E 'object path|MediaTransport1|/org/bluez/hci0' "
+                                     "> /tmp/m0_bt_objs.txt 2>/dev/null) &");
+                        bt->objs_inflight = true;
+                        bt->objs_start_ms = now_ms;
+                        bt->objs_tries++;
+                    }
                 } else if (cst == 0) {
                     if (ui->bt_connecting) {
                         if (elapsed >= 15000ULL) {
@@ -2780,6 +2897,64 @@ static void bt_sync_tick(hci_ipc_server *srv, int dac_fd, m0_ui *ui, const hci_s
                 bt->poll_inflight = true;
                 bt->last_poll_ms = now_ms;
             }
+        }
+    }
+
+    /* Fix 44: phone-side (AVRCP absolute) volume support — resolve the transport object, then
+     * poll MediaTransport1.Volume (1 s unlocked / 6 s locked) and apply it as our DAC volume. */
+    if (bt->objs_inflight) {
+        struct stat ost;
+        bool done = (stat("/tmp/m0_bt_objs.txt", &ost) == 0) ||
+                    (now_ms - bt->objs_start_ms) >= 5000ULL;
+        if (done) {
+            bt->objs_inflight = false;
+            FILE *fp = fopen("/tmp/m0_bt_objs.txt", "rb");
+            if (fp) {
+                static char obuf[16384];
+                size_t got = fread(obuf, 1, sizeof(obuf) - 1, fp);
+                fclose(fp);
+                obuf[got] = '\0';
+                if (bt_parse_transport_path(obuf, bt->connected_mac, bt->vol_path, sizeof(bt->vol_path))) {
+                    bt->vol_path_ok = true;
+                    bt->last_avrcp_vol = -1;
+                    fprintf(stdout, "[BT] AVRCP transport path=%s\n", bt->vol_path);
+                }
+            }
+        }
+    }
+    if (bt->vol_path_ok && bt->stack_up && bt_is_valid_mac(bt->connected_mac)) {
+        if (bt->vol_inflight) {
+            if (now_ms - bt->last_vol_ms >= 300ULL) {
+                bt->vol_inflight = false;
+                FILE *fp = fopen("/tmp/m0_bt_vol.txt", "rb");
+                if (fp) {
+                    char vbuf[256];
+                    size_t got = fread(vbuf, 1, sizeof(vbuf) - 1, fp);
+                    fclose(fp);
+                    vbuf[got] = '\0';
+                    int av = bt_parse_avrcp_volume(vbuf);
+                    if (av >= 0 && av <= 127 && av != bt->last_avrcp_vol) {
+                        bt->last_avrcp_vol = av;
+                        int vol = (av * 100 + 63) / 127;
+                        if (vol > ui->vol_limit) vol = ui->vol_limit;
+                        if (vol != ui->volume) {
+                            ui->volume = vol;
+                            ui->dirty = true;
+                            fprintf(stdout, "[BT] AVRCP vol=%d -> %d%%\n", av, vol);
+                        }
+                    }
+                }
+            }
+        } else if (now_ms - bt->last_vol_ms >= (ui->screen_locked ? 6000ULL : 1000ULL)) {
+            char vcmd[320];
+            snprintf(vcmd, sizeof(vcmd),
+                     "rm -f /tmp/m0_bt_vol.txt; (dbus-send --system --print-reply "
+                     "--dest=org.bluez %s org.freedesktop.DBus.Properties.Get "
+                     "string:org.bluez.MediaTransport1 string:Volume > /tmp/m0_bt_vol.txt 2>/dev/null) &",
+                     bt->vol_path);
+            (void)system(vcmd);
+            bt->vol_inflight = true;
+            bt->last_vol_ms = now_ms;
         }
     }
 }
@@ -3501,10 +3676,13 @@ static void apply_panel_blank(linux_hw *hw, bool blank, int *last_blank) {
     int want = blank ? 1 : 0;
     if (*last_blank == want) return;
     int arg = blank ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK;
+    uint64_t t0 = monotonic_ms();
     int rc = ioctl(hw->fb_fd, FBIOBLANK, arg);
+    uint64_t took_ms = monotonic_ms() - t0;
     if (rc == 0) {
         *last_blank = want;
-        fprintf(stdout, "[FB] panel %s (FBIOBLANK=%d)\n", blank ? "POWERDOWN" : "UNBLANK", arg);
+        fprintf(stdout, "[FB] panel %s (FBIOBLANK=%d, %llums)\n",
+                blank ? "POWERDOWN" : "UNBLANK", arg, (unsigned long long)took_ms);
     } else {
         *last_blank = 2;
         fprintf(stdout, "[FB] FBIOBLANK not supported rc=%d errno=%d -> backlight-only sleep\n",
@@ -4738,6 +4916,60 @@ static bool test_fix42_brightness_floor(m0_font_provider font) {
     return ok;
 }
 
+/* Fix 44: phone-side AVRCP volume parsers + instant power-press wake. */
+static bool test_fix44_avrcp_and_wake(m0_font_provider font) {
+    bool ok = bt_parse_avrcp_volume("   variant uint16 87\n") == 87 &&
+              bt_parse_avrcp_volume("   87\n") == 87 &&
+              bt_parse_avrcp_volume("   variant uint16 127") == 127 &&
+              bt_parse_avrcp_volume("Error org.freedesktop.DBus...") == -1;
+    if (ok) {
+        const char *typed =
+            "   dict entry(\n"
+            "      object path \"/org/bluez/hci0/dev_18_67_EF_15_DA_80/fd0\"\n"
+            "      array [\n"
+            "         dict entry(\n"
+            "            string \"org.bluez.MediaTransport1\"\n"
+            "            array [\n";
+        const char *literal =
+            "   /org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/sep2\n"
+            "      array [\n"
+            "         dict entry(\n"
+            "            org.bluez.MediaTransport1\n"
+            "            array [\n";
+        char path[128];
+        ok = bt_parse_transport_path(typed, "18:67:EF:15:DA:80", path, sizeof(path)) &&
+             strcmp(path, "/org/bluez/hci0/dev_18_67_EF_15_DA_80/fd0") == 0 &&
+             bt_parse_transport_path(literal, "AA:BB:CC:DD:EE:01", path, sizeof(path)) &&
+             strcmp(path, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/sep2") == 0 &&
+             !bt_parse_transport_path(typed, "AA:BB:CC:DD:EE:FF", path, sizeof(path));
+    }
+    if (ok) {
+        /* Instant wake: the press itself lights the screen; the pending single-press
+         * must not re-lock it 0.3 s later. */
+        m0_ui_init(&g_ui, font);
+        g_ui.screen_locked = true;
+        m0_input_event pk = {M0_IN_KEY, 0, 0, 0, M0_KEY_POWER};
+        m0_ui_handle_input(&g_ui, &pk, 0.016f);
+        bool wake_ok = (!g_ui.screen_locked && g_ui.pwr_wake_press);
+        for (int i = 0; i < 30; i++) m0_ui_update(&g_ui, 0.016f);
+        wake_ok = wake_ok && !g_ui.screen_locked && !g_ui.pwr_wake_press;
+        /* Double press while locked: wake instantly, shortcut still fires, no re-lock. */
+        bool dbl_ok = true;
+        m0_ui_init(&g_ui, font);
+        g_ui.screen_locked = true;
+        bool was_playing = g_ui.playing;
+        m0_ui_handle_input(&g_ui, &pk, 0.016f);
+        m0_ui_handle_input(&g_ui, &pk, 0.016f);
+        for (int i = 0; i < 30; i++) m0_ui_update(&g_ui, 0.016f);
+        dbl_ok = !g_ui.screen_locked && (g_ui.playing != was_playing);
+        if (!wake_ok || !dbl_ok) {
+            fprintf(stderr, "DIAG-FIX44-WAKE: wake=%d dbl=%d\n", (int)wake_ok, (int)dbl_ok);
+        }
+        ok = ok && wake_ok && dbl_ok;
+    }
+    return ok;
+}
+
 static int run_self_test(const char *font_path) {
     if (!m0_spring_self_check() || !m0_theme_self_check() || !m0_lyrics_tag_self_check()) {
         fprintf(stderr, "ERROR: core self-check failed\n");
@@ -5764,25 +5996,27 @@ static int run_self_test(const char *font_path) {
     bool fix41_ok = test_fix41_standby_power();
     /* Verify Fix 42 brightness floor + no double dim on device */
     bool fix42_ok = test_fix42_brightness_floor(font);
+    /* Verify Fix 44 AVRCP volume parsing + instant power-press wake */
+    bool fix44_ok = test_fix44_avrcp_and_wake(font);
 
     /* Verify UI core memory strictly < 1.50 MB */
     bool mem_ok = (m0_ui_core_memory_bytes() < (size_t)(1.50 * 1024.0 * 1024.0));
 
     if (scan_cnt != 3 || !sort_ok || !cache_ok || !fmt_ok || !audio_hw_ok || !gapless_ipc_ok || !boot_pol_ok ||
         !m3u_ok || !gbk_reader_ok || !pwr_dedupe_ok || !tag_cat_ok || !rotary_ok || !no_demo_ok || !state_fav_ok ||
-        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !fix33_ok || !fix40_ok || !fix41_ok || !fix42_ok || !mem_ok) {
-        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d f33=%d f40=%d f41=%d f42=%d mem=%d)\n",
+        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !fix33_ok || !fix40_ok || !fix41_ok || !fix42_ok || !fix44_ok || !mem_ok) {
+        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d f33=%d f40=%d f41=%d f42=%d f44=%d mem=%d)\n",
                 scan_cnt, (int)sort_ok, (int)cache_ok, (int)fmt_ok, (int)audio_hw_ok,
                 (int)gapless_ipc_ok, (int)boot_pol_ok, (int)m3u_ok, (int)gbk_reader_ok,
                 (int)pwr_dedupe_ok, (int)tag_cat_ok,
                 (int)rotary_ok, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
                 (int)no_demo_ok, (int)state_fav_ok, (int)folder_create_ok, (int)no_cutoff_ok,
-                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)fix33_ok, (int)fix40_ok, (int)fix41_ok, (int)fix42_ok, (int)mem_ok);
+                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)fix33_ok, (int)fix40_ok, (int)fix41_ok, (int)fix42_ok, (int)fix44_ok, (int)mem_ok);
         m0_platform_ft_font_shutdown();
         return 1;
     }
 
-    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | fix33-perf=OK | fix40=OK | fix41=OK | fix42=OK | mem=%.2fMB\n",
+    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | fix33-perf=OK | fix40=OK | fix41=OK | fix42=OK | fix44=OK | mem=%.2fMB\n",
            nonzero_total, px565, scan_cnt, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
            (double)m0_ui_core_memory_bytes() / (1024.0 * 1024.0));
 

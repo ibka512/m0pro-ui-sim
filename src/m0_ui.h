@@ -425,6 +425,7 @@ typedef struct {
     float idle_timer;     /* seconds since last user input while unlocked */
     float brightness;     /* M0_BRIGHTNESS_MIN..1.00 */
     bool hw_backlight;    /* true on device: platform backlight does the dimming, no software dim */
+    bool pwr_wake_press;  /* Fix 44: this power press already woke the screen; skip re-lock */
     int battery_pct;
     bool charging;
     bool reduced_motion;

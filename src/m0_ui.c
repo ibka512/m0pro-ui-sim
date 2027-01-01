@@ -2431,10 +2431,20 @@ static void register_power_click(m0_ui *ui) {
         execute_power_single(ui);
         return;
     }
+    /* Fix 44: while locked, light the screen the instant the press arrives (no 0.3 s wait).
+     * The click sequence keeps counting so double/triple shortcuts still work, but the final
+     * single-press action must not immediately re-lock the screen we just woke. */
+    if (ui->screen_locked && ui->pwr_click_count == 0) {
+        ui->screen_locked = false;
+        ui->idle_timer = 0.0f;
+        ui->pwr_wake_press = true;
+        show_toast(ui, TR("已唤醒屏幕", "Screen on"));
+    }
     ui->pwr_click_count++;
     if (ui->pwr_click_count >= 3) {
         ui->pwr_click_count = 0;
         ui->pwr_click_timer = 0.0f;
+        ui->pwr_wake_press = false;
         if (ui->wheel_tpl_action != M0_WS_OFF) {
             execute_wheel_shortcut(ui, ui->wheel_tpl_action);
         }
@@ -3140,6 +3150,7 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->enter_click_timer = 0.0f;
     ui->pwr_click_count = 0;
     ui->pwr_click_timer = 0.0f;
+    ui->pwr_wake_press = false;
 
     /* Pocket TXT Reader defaults (Round 11) */
     ui->reader_mode = M0_RDR_CLOSED;
@@ -4566,8 +4577,13 @@ void m0_ui_update(m0_ui *ui, float dt) {
             ui->pwr_click_count = 0;
             ui->pwr_click_timer = 0.0f;
             if (cnt == 1) {
-                execute_power_single(ui);
+                if (ui->pwr_wake_press) {
+                    ui->pwr_wake_press = false; /* press already woke the screen — don't re-lock */
+                } else {
+                    execute_power_single(ui);
+                }
             } else if (cnt == 2) {
+                ui->pwr_wake_press = false;
                 execute_wheel_shortcut(ui, ui->wheel_dbl_action);
             }
             ui->dirty = true;
