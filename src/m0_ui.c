@@ -19,11 +19,21 @@
 
 /* Fixed center focus lens for WHEEL_TRACK perspective picker (>= 48 px row height, max 3-4 rows) */
 #define WHEEL_LENS_X     10.0f
-#define WHEEL_LENS_W     220.0f
+#define WHEEL_LENS_W     216.0f
 #define WHEEL_LENS_H     56.0f
 #define WHEEL_LENS_R     16.0f
 #define WHEEL_LENS_CY    152.0f
 #define WHEEL_LENS_Y     (WHEEL_LENS_CY - WHEEL_LENS_H * 0.5f)
+
+/* Canonical top-right 7-segment battery ring coordinates (identical across ALL screens) */
+#define M0_BAT_RING_CX   222.0f
+#define M0_BAT_RING_CY   13.0f
+#define M0_BAT_RING_R    5.8f
+#define M0_BAT_RING_T    2.0f
+
+/* Symmetric vertical span for the crescent arc scrollbar (centered on M0_ARC_CY = 120.0f) */
+#define ARC_SCRUB_Y0     34.0f
+#define ARC_SCRUB_Y1     206.0f
 
 #define NP_COVER_X       79.0f
 #define NP_COVER_Y       8.0f
@@ -1705,6 +1715,8 @@ static void open_settings(m0_ui *ui, m0_settings_page page) {
     ui->settings_cursor = 0;
     m0_spring_snap(&ui->settings_wheel_spring, 0.0f);
     m0_spring_snap(&ui->settings_prefs_spring, (float)ui->settings_prefs_cursor);
+    m0_spring_snap(&ui->settings_adv_spring, (float)ui->settings_adv_cursor);
+    m0_spring_snap(&ui->bt_wheel_spring, (float)ui->bt_list_scroll);
     if (ui->qs_spring.target > 0.5f) {
         if (ui->reduced_motion) m0_spring_snap(&ui->qs_spring, 0.0f);
         else m0_spring_set_target(&ui->qs_spring, 0.0f);
@@ -1857,7 +1869,8 @@ static void open_onthego_menu(m0_ui *ui, int row) {
 }
 
 static bool can_edge_back(const m0_ui *ui) {
-    return (ui->reader_mode != M0_RDR_CLOSED) ||
+    return (ui->app_mode != M0_APP_CLOSED) ||
+           (ui->reader_mode != M0_RDR_CLOSED) ||
            (ui->settings_page != M0_SET_CLOSED) ||
            ui->queue_open ||
            (ui->trans_spring.value > 0.45f && ui->lyrics_spring.value > 0.45f) ||
@@ -1886,8 +1899,20 @@ static void perform_edge_back(m0_ui *ui) {
         ui->reader_mode = M0_RDR_SHELF;
     } else if (ui->reader_mode == M0_RDR_SHELF) {
         ui->reader_mode = M0_RDR_CLOSED;
+        if (ui->reader_from_apps) {
+            ui->reader_from_apps = false;
+            ui->app_mode = M0_APP_MENU;
+            m0_spring_snap(&ui->apps_wheel_spring, (float)ui->apps_cursor);
+        }
+    } else if (ui->app_mode == M0_APP_BRICK) {
+        ui->app_mode = M0_APP_MENU;
+        m0_spring_snap(&ui->apps_wheel_spring, (float)ui->apps_cursor);
+    } else if (ui->app_mode == M0_APP_MENU) {
+        ui->app_mode = M0_APP_CLOSED;
     } else if (ui->settings_page == M0_SET_PREFS) {
         ui->settings_page = M0_SET_ROOT;
+    } else if (ui->settings_page == M0_SET_EQ) {
+        ui->settings_page = M0_SET_AUDIO;
     } else if (ui->settings_page > M0_SET_ROOT) {
         ui->settings_page = M0_SET_PREFS;
     } else if (ui->settings_page == M0_SET_ROOT) {
@@ -2019,9 +2044,19 @@ static int rdr_lines_per_page(int tier) {
     return 9;
 }
 
+static bool rdr_is_cjk_no_lead(const char *s, size_t pos, size_t len) {
+    if (pos + 3 > len) return false;
+    const char *p = s + pos;
+    return (memcmp(p, "，", 3) == 0 || memcmp(p, "。", 3) == 0 ||
+            memcmp(p, "、", 3) == 0 || memcmp(p, "；", 3) == 0 ||
+            memcmp(p, "：", 3) == 0 || memcmp(p, "！", 3) == 0 ||
+            memcmp(p, "？", 3) == 0);
+}
+
 static size_t rdr_next_line(m0_gfx *g, const char *s, int px, float max_w,
                             char *out, size_t out_sz) {
     size_t pos = 0;
+    size_t prev_pos = 0;
     size_t len = strlen(s);
     char tmp[192];
     while (pos < len) {
@@ -2039,7 +2074,11 @@ static size_t rdr_next_line(m0_gfx *g, const char *s, int px, float max_w,
         memcpy(tmp, s, pos + cl);
         tmp[pos + cl] = '\0';
         int w = m0_gfx_measure_utf8(g, tmp, px, M0_WEIGHT_REGULAR);
-        if ((float)w > max_w && pos > 0) break;
+        if ((float)w > max_w && pos > 0) {
+            if (rdr_is_cjk_no_lead(s, pos, len) && prev_pos > 0) pos = prev_pos;
+            break;
+        }
+        prev_pos = pos;
         pos += cl;
         if ((float)w > max_w) break;
     }
@@ -2290,8 +2329,206 @@ static void reader_open_shelf(m0_ui *ui) {
     if (ui->queue_open) set_queue_open(ui, false);
     ui->onthego_open = false;
     reader_refresh_all_totals(ui);
+    m0_spring_snap(&ui->reader_shelf_spring, (float)ui->reader_shelf_cursor);
     ui->reader_mode = M0_RDR_SHELF;
     ui->reader_dirty = true;
+}
+
+/* ---- Apps Launcher & iPod Classic Brick Breaker Game (Fix 46) ---- */
+#define BRICK_PAD_W       52.0f
+#define BRICK_PAD_H       8.0f
+#define BRICK_PAD_Y       214.0f
+#define BRICK_BALL_R      4.2f
+#define BRICK_WALL_L      6.0f
+#define BRICK_WALL_R      ((float)M0_W - 6.0f)
+#define BRICK_TOP_Y       28.0f
+#define BRICK_W           34.0f
+#define BRICK_H           12.0f
+#define BRICK_GAP_X       3.0f
+#define BRICK_GAP_Y       3.0f
+#define BRICK_GRID_X0     10.5f
+#define BRICK_GRID_Y0     36.0f
+#define BRICK_WHEEL_STEP  18.0f
+
+static void brick_reset_ball(m0_ui *ui) {
+    ui->brick_ball_x = ui->brick_paddle_x + BRICK_PAD_W * 0.5f;
+    ui->brick_ball_y = BRICK_PAD_Y - BRICK_BALL_R - 1.5f;
+    ui->brick_ball_vx = 0.0f;
+    ui->brick_ball_vy = 0.0f;
+}
+
+static void brick_fill_grid(m0_ui *ui) {
+    ui->brick_left = M0_BRICK_ROWS * M0_BRICK_COLS;
+    for (int r = 0; r < M0_BRICK_ROWS; r++) {
+        for (int c = 0; c < M0_BRICK_COLS; c++) {
+            ui->brick_alive[r][c] = 1;
+        }
+    }
+}
+
+static void brick_new_game(m0_ui *ui) {
+    ui->brick_score = 0;
+    ui->brick_lives = 3;
+    ui->brick_level = 1;
+    ui->brick_paddle_x = ((float)M0_W - BRICK_PAD_W) * 0.5f;
+    brick_fill_grid(ui);
+    brick_reset_ball(ui);
+    ui->brick_state = M0_BRICK_READY;
+    ui->dirty = true;
+}
+
+static void brick_launch_or_restart(m0_ui *ui) {
+    if (ui->brick_state == M0_BRICK_OVER) {
+        brick_new_game(ui);
+        return;
+    }
+    if (ui->brick_state == M0_BRICK_WIN) {
+        ui->brick_level++;
+        brick_fill_grid(ui);
+        brick_reset_ball(ui);
+        ui->brick_state = M0_BRICK_READY;
+        ui->dirty = true;
+        return;
+    }
+    if (ui->brick_state == M0_BRICK_READY) {
+        float spd = 128.0f + (float)(ui->brick_level - 1) * 18.0f;
+        if (spd > 210.0f) spd = 210.0f;
+        float dir = ((ui->brick_level + ui->brick_score) & 1) ? 0.56f : -0.56f;
+        ui->brick_ball_vx = spd * dir;
+        ui->brick_ball_vy = -spd * 0.83f;
+        ui->brick_state = M0_BRICK_PLAYING;
+        ui->dirty = true;
+    }
+}
+
+static void brick_move_paddle(m0_ui *ui, float dx) {
+    ui->brick_paddle_x = clampf(ui->brick_paddle_x + dx, BRICK_WALL_L, BRICK_WALL_R - BRICK_PAD_W);
+    if (ui->brick_state == M0_BRICK_READY) {
+        ui->brick_ball_x = ui->brick_paddle_x + BRICK_PAD_W * 0.5f;
+    }
+    ui->dirty = true;
+}
+
+static void apps_open_menu(m0_ui *ui) {
+    if (ui->qs_spring.target > 0.5f || ui->qs_spring.value > 0.1f) {
+        m0_spring_snap(&ui->qs_spring, 0.0f);
+    }
+    if (ui->settings_page != M0_SET_CLOSED) close_settings(ui);
+    if (ui->queue_open) set_queue_open(ui, false);
+    ui->onthego_open = false;
+    ui->reader_mode = M0_RDR_CLOSED;
+    ui->reader_from_apps = false;
+    ui->app_mode = M0_APP_MENU;
+    m0_spring_snap(&ui->apps_wheel_spring, (float)ui->apps_cursor);
+    ui->dirty = true;
+}
+
+static void apps_activate_item(m0_ui *ui, int idx) {
+    if (idx == 0) {
+        ui->app_mode = M0_APP_BRICK;
+        if (ui->brick_left <= 0 || ui->brick_state == M0_BRICK_OVER) {
+            brick_new_game(ui);
+        }
+        ui->dirty = true;
+    } else {
+        ui->app_mode = M0_APP_CLOSED;
+        ui->reader_from_apps = true;
+        reader_open_shelf(ui);
+    }
+}
+
+static void brick_step_physics(m0_ui *ui, float dt) {
+    if (ui->app_mode != M0_APP_BRICK || ui->brick_state != M0_BRICK_PLAYING) return;
+    if (dt > 0.05f) dt = 0.05f;
+    int sub = 2;
+    float hdt = dt / (float)sub;
+    for (int s = 0; s < sub; s++) {
+        ui->brick_ball_x += ui->brick_ball_vx * hdt;
+        ui->brick_ball_y += ui->brick_ball_vy * hdt;
+
+        /* Side & top wall bounce */
+        if (ui->brick_ball_x - BRICK_BALL_R < BRICK_WALL_L) {
+            ui->brick_ball_x = BRICK_WALL_L + BRICK_BALL_R;
+            ui->brick_ball_vx = fabsf(ui->brick_ball_vx);
+        } else if (ui->brick_ball_x + BRICK_BALL_R > BRICK_WALL_R) {
+            ui->brick_ball_x = BRICK_WALL_R - BRICK_BALL_R;
+            ui->brick_ball_vx = -fabsf(ui->brick_ball_vx);
+        }
+        if (ui->brick_ball_y - BRICK_BALL_R < BRICK_TOP_Y) {
+            ui->brick_ball_y = BRICK_TOP_Y + BRICK_BALL_R;
+            ui->brick_ball_vy = fabsf(ui->brick_ball_vy);
+        }
+
+        /* Paddle collision with controllable reflection angle */
+        if (ui->brick_ball_vy > 0.0f &&
+            ui->brick_ball_y + BRICK_BALL_R >= BRICK_PAD_Y &&
+            ui->brick_ball_y - BRICK_BALL_R <= BRICK_PAD_Y + BRICK_PAD_H &&
+            ui->brick_ball_x + BRICK_BALL_R >= ui->brick_paddle_x &&
+            ui->brick_ball_x - BRICK_BALL_R <= ui->brick_paddle_x + BRICK_PAD_W) {
+            float spd = sqrtf(ui->brick_ball_vx * ui->brick_ball_vx +
+                              ui->brick_ball_vy * ui->brick_ball_vy);
+            float hit = clampf((ui->brick_ball_x - (ui->brick_paddle_x + BRICK_PAD_W * 0.5f)) /
+                               (BRICK_PAD_W * 0.5f), -1.0f, 1.0f);
+            float ang = hit * 0.96f; /* up to ~55 deg */
+            ui->brick_ball_vx = spd * sinf(ang);
+            ui->brick_ball_vy = -spd * cosf(ang);
+            ui->brick_ball_y = BRICK_PAD_Y - BRICK_BALL_R - 0.5f;
+        }
+
+        /* Brick collisions */
+        bool hit_brick = false;
+        for (int r = 0; r < M0_BRICK_ROWS && !hit_brick; r++) {
+            float by = BRICK_GRID_Y0 + (float)r * (BRICK_H + BRICK_GAP_Y);
+            if (ui->brick_ball_y + BRICK_BALL_R < by ||
+                ui->brick_ball_y - BRICK_BALL_R > by + BRICK_H) continue;
+            for (int c = 0; c < M0_BRICK_COLS; c++) {
+                if (!ui->brick_alive[r][c]) continue;
+                float bx = BRICK_GRID_X0 + (float)c * (BRICK_W + BRICK_GAP_X);
+                if (ui->brick_ball_x + BRICK_BALL_R >= bx &&
+                    ui->brick_ball_x - BRICK_BALL_R <= bx + BRICK_W) {
+                    ui->brick_alive[r][c] = 0;
+                    ui->brick_left--;
+                    int pts = (r == 0) ? 30 : ((r <= 2) ? 20 : 10);
+                    ui->brick_score += pts;
+                    if (ui->brick_score > ui->brick_best) ui->brick_best = ui->brick_score;
+                    float dx_l = fabsf((ui->brick_ball_x + BRICK_BALL_R) - bx);
+                    float dx_r = fabsf((bx + BRICK_W) - (ui->brick_ball_x - BRICK_BALL_R));
+                    float dy_t = fabsf((ui->brick_ball_y + BRICK_BALL_R) - by);
+                    float dy_b = fabsf((by + BRICK_H) - (ui->brick_ball_y - BRICK_BALL_R));
+                    float min_x = (dx_l < dx_r) ? dx_l : dx_r;
+                    float min_y = (dy_t < dy_b) ? dy_t : dy_b;
+                    if (min_x < min_y) ui->brick_ball_vx = -ui->brick_ball_vx;
+                    else ui->brick_ball_vy = -ui->brick_ball_vy;
+                    hit_brick = true;
+                    break;
+                }
+            }
+        }
+
+        if (ui->brick_left <= 0) {
+            ui->brick_state = M0_BRICK_WIN;
+            ui->brick_ball_vx = 0.0f;
+            ui->brick_ball_vy = 0.0f;
+            ui->dirty = true;
+            return;
+        }
+
+        /* Missed paddle -> lose a life */
+        if (ui->brick_ball_y - BRICK_BALL_R > (float)M0_H) {
+            ui->brick_lives--;
+            if (ui->brick_lives <= 0) {
+                ui->brick_lives = 0;
+                ui->brick_state = M0_BRICK_OVER;
+            } else {
+                ui->brick_paddle_x = ((float)M0_W - BRICK_PAD_W) * 0.5f;
+                brick_reset_ball(ui);
+                ui->brick_state = M0_BRICK_READY;
+            }
+            ui->dirty = true;
+            return;
+        }
+    }
+    ui->dirty = true;
 }
 
 static void reader_open_book(m0_ui *ui, int book_idx) {
@@ -2313,6 +2550,7 @@ static void reader_step_page(m0_ui *ui, int delta) {
     ui->reader_book_page[b] = next;
 }
 
+#if M0_ENABLE_DEMO_DATA
 static void reader_set_font_size(m0_ui *ui, int tier) {
     if (tier < 0) tier = 0;
     if (tier > 2) tier = 2;
@@ -2329,6 +2567,7 @@ static void reader_set_font_size(m0_ui *ui, int tier) {
     if (new_page >= ui->reader_page_count) new_page = ui->reader_page_count - 1;
     ui->reader_book_page[b] = new_page;
 }
+#endif
 
 static void open_now_playing(m0_ui *ui, int track_idx);
 static void activate_list_row(m0_ui *ui, int row);
@@ -2348,8 +2587,116 @@ static void activate_settings_root_row(m0_ui *ui, int row) {
     }
 }
 
+static void activate_settings_adv_row(m0_ui *ui, int row) {
+    switch (row) {
+        case 0:
+            ui->output_balanced = !ui->output_balanced;
+            show_toast(ui, ui->output_balanced ? TR("4.4mm 平衡输出", "4.4mm Balanced") : TR("3.5mm 单端输出", "3.5mm SE"));
+            break;
+        case 1:
+            ui->replaygain_mode = (ui->replaygain_mode + 1) % 3;
+            break;
+        case 2:
+            ui->dsd_mode = (ui->dsd_mode + 1) % 3;
+            break;
+        case 3:
+            ui->jack_auto_pause = !ui->jack_auto_pause;
+            break;
+        case 4:
+            ui->sleep_poweroff = !ui->sleep_poweroff;
+            break;
+        case 5:
+            ui->synclink_on = !ui->synclink_on;
+            show_toast(ui, ui->synclink_on ? TR("Synclink 待反汇编接入", "Synclink WIP") : TR("Synclink 已关", "Synclink Off"));
+            break;
+        case 6:
+            if (!ui->ota_available) {
+                show_toast(ui, TR("未检测到 update.bin", "No update.bin"));
+            } else if (!ui->ota_confirm_arm) {
+                ui->ota_confirm_arm = true;
+                show_toast(ui, TR("再点一次重启升级", "Tap again to update"));
+            } else {
+                ui->ota_confirm_arm = false;
+                ui->ota_update_req = true;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static void toggle_bt_device_at(m0_ui *ui, int d) {
+#if M0_ENABLE_DEMO_DATA
+    int max_d = ui->bt_real_active ? ui->bt_dev_count : 3;
+#else
+    int max_d = ui->bt_dev_count;
+#endif
+    if (d < 0 || d >= max_d) return;
+    if (ui->bt_paired_idx == d) {
+        ui->bt_paired_idx = -1;
+        ui->bt_enabled = false;
+        ui->bt_connecting = false;
+        ui->bt_connected = false;
+    } else {
+        ui->bt_paired_idx = d;
+        ui->bt_enabled = true;
+        ui->bt_connecting = true;
+        ui->bt_connected = false;
+        show_toast(ui, TR("正在连接蓝牙设备...", "Connecting BT..."));
+    }
+    ui->dirty = true;
+}
+
+static float bt_wheel_row_dy(float delta) {
+    float a = fabsf(delta);
+    float s = (delta >= 0.0f) ? 1.0f : -1.0f;
+    return s * (40.0f * a / (1.0f + 0.14f * a));
+}
+
+static int bt_wheel_hit_idx(float py, int count, float scroll_idx, float center_y) {
+    int best = -1;
+    float best_dist = 24.0f;
+    for (int row = 0; row < count; row++) {
+        float cy = center_y + bt_wheel_row_dy((float)row - scroll_idx);
+        float dist = fabsf(py - cy);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = row;
+        }
+    }
+    return best;
+}
+
+static float shelf_wheel_row_dy(float delta) {
+    float a = fabsf(delta);
+    float s = (delta >= 0.0f) ? 1.0f : -1.0f;
+    return s * (54.0f * a / (1.0f + 0.12f * a));
+}
+
+static int shelf_wheel_hit_idx(float py, int count, float scroll_idx, float center_y) {
+    int best = -1;
+    float best_dist = 30.0f;
+    for (int row = 0; row < count; row++) {
+        float cy = center_y + shelf_wheel_row_dy((float)row - scroll_idx);
+        float dist = fabsf(py - cy);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = row;
+        }
+    }
+    return best;
+}
+
 static void execute_enter_single(m0_ui *ui) {
     if (ui->screen_locked) return;
+    if (ui->app_mode == M0_APP_MENU) {
+        apps_activate_item(ui, ui->apps_cursor);
+        return;
+    }
+    if (ui->app_mode == M0_APP_BRICK) {
+        brick_launch_or_restart(ui);
+        return;
+    }
     if (ui->reader_mode == M0_RDR_CHAPTERS) {
         if (ui->reader_chap_tab == 1) reader_jump_bookmark(ui, ui->reader_chap_cursor);
         else reader_jump_chapter(ui, ui->reader_chap_cursor);
@@ -2367,6 +2714,17 @@ static void execute_enter_single(m0_ui *ui) {
         activate_settings_root_row(ui, ui->settings_cursor);
     } else if (ui->settings_page == M0_SET_PREFS) {
         ui->settings_page = (m0_settings_page)(ui->settings_prefs_cursor + 1);
+        if (ui->settings_page == M0_SET_ADVANCED) {
+            m0_spring_snap(&ui->settings_adv_spring, (float)ui->settings_adv_cursor);
+        } else if (ui->settings_page == M0_SET_BT) {
+            m0_spring_snap(&ui->bt_wheel_spring, (float)ui->bt_list_scroll);
+        }
+    } else if (ui->settings_page == M0_SET_ADVANCED) {
+        activate_settings_adv_row(ui, ui->settings_adv_cursor);
+    } else if (ui->settings_page == M0_SET_BT) {
+        toggle_bt_device_at(ui, ui->bt_list_scroll);
+    } else if (ui->settings_page == M0_SET_AUDIO) {
+        ui->settings_page = M0_SET_EQ;
     } else if (ui->queue_open) {
         if (ui->queue_cursor >= 0 && ui->queue_cursor < ui->queue_count) {
             int tid = ui->queue_order[ui->queue_cursor];
@@ -2893,6 +3251,28 @@ static void set_lyrics_open(m0_ui *ui, bool open) {
 static void handle_wheel_step(m0_ui *ui, int step) {
     if (step == 0) return;
 
+    /* Apps launcher perspective wheel (2 items: Brick Breaker / TXT Reader) */
+    if (ui->app_mode == M0_APP_MENU) {
+        int dir = (step < 0) ? 1 : -1;
+        int next = ui->apps_cursor + dir;
+        if (next < 0 || next > 1) {
+            if (!ui->reduced_motion) {
+                ui->apps_wheel_spring.velocity += (float)dir * 2.4f;
+                ui->apps_wheel_spring.active = true;
+            }
+            return;
+        }
+        ui->apps_cursor = next;
+        if (ui->reduced_motion) m0_spring_snap(&ui->apps_wheel_spring, (float)next);
+        else m0_spring_set_target(&ui->apps_wheel_spring, (float)next);
+        return;
+    }
+    /* iPod Classic Brick Breaker: DOWN (step<0) = LEFT, UP (step>0) = RIGHT */
+    if (ui->app_mode == M0_APP_BRICK) {
+        brick_move_paddle(ui, (step > 0) ? BRICK_WHEEL_STEP : -BRICK_WHEEL_STEP);
+        return;
+    }
+
     /* Pocket TXT Reader: wheel flips pages (shelf selects book, chapters scrolls perspective wheel) */
     if (ui->reader_mode == M0_RDR_CHAPTERS) {
         int b = ui->reader_book;
@@ -2917,12 +3297,24 @@ static void handle_wheel_step(m0_ui *ui, int step) {
         if (bc <= 0) return;
         int dir = (step < 0) ? 1 : -1;
         int next = ui->reader_shelf_cursor + dir;
-        if (next < 0) next = 0;
-        if (next >= bc) next = bc - 1;
+        if (next < 0 || next >= bc) {
+            if (!ui->reduced_motion) {
+                ui->reader_shelf_spring.velocity += (float)dir * 2.4f;
+                ui->reader_shelf_spring.active = true;
+            }
+            return;
+        }
         ui->reader_shelf_cursor = next;
+        if (ui->reduced_motion) m0_spring_snap(&ui->reader_shelf_spring, (float)next);
+        else m0_spring_set_target(&ui->reader_shelf_spring, (float)next);
         return;
     }
-    if (ui->reader_mode == M0_RDR_READING || ui->reader_mode == M0_RDR_MENU) {
+    if (ui->reader_mode == M0_RDR_MENU) {
+        /* Menu overlay tells user "拨动滚轮进行调节。" — wheel adjusts volume while open */
+        trigger_volume(ui, -step * 2);
+        return;
+    }
+    if (ui->reader_mode == M0_RDR_READING) {
         reader_step_page(ui, (step < 0) ? 1 : -1);
         return;
     }
@@ -2958,17 +3350,55 @@ static void handle_wheel_step(m0_ui *ui, int step) {
         else m0_spring_set_target(&ui->settings_prefs_spring, (float)next);
         return;
     }
-    if (ui->settings_page == M0_SET_BT) {
-        int bt_cnt = ui->bt_real_active ? ui->bt_dev_count : 3;
-        int max_scroll = (bt_cnt > 3) ? bt_cnt - 3 : 0;
+    if (ui->settings_page == M0_SET_ADVANCED) {
         int dir = (step > 0) ? 1 : -1;
-        int ns = ui->bt_list_scroll + dir;
-        if (ns < 0) ns = 0;
-        if (ns > max_scroll) ns = max_scroll;
-        if (ns != ui->bt_list_scroll) {
-            ui->bt_list_scroll = ns;
+        int next = ui->settings_adv_cursor + dir;
+        if (next < 0 || next > 6) {
+            if (!ui->reduced_motion) {
+                ui->settings_adv_spring.velocity += (float)dir * 2.4f;
+                ui->settings_adv_spring.active = true;
+            }
+            return;
+        }
+        ui->settings_adv_cursor = next;
+        if (ui->reduced_motion) m0_spring_snap(&ui->settings_adv_spring, (float)next);
+        else m0_spring_set_target(&ui->settings_adv_spring, (float)next);
+        return;
+    }
+    if (ui->settings_page == M0_SET_EQ) {
+        int delta = (step < 0) ? 1 : -1;
+        int b = ui->eq_sel_band;
+        if (b < 0 || b > 4) b = 0;
+        int v = ui->eq_bands[b] + delta;
+        if (v < -6) v = -6;
+        if (v > 6) v = 6;
+        if (v != ui->eq_bands[b]) {
+            ui->eq_bands[b] = v;
+            ui->eq_preset = 5;
             ui->dirty = true;
         }
+        return;
+    }
+    if (ui->settings_page == M0_SET_BT) {
+#if M0_ENABLE_DEMO_DATA
+        int bt_cnt = ui->bt_real_active ? ui->bt_dev_count : 3;
+#else
+        int bt_cnt = ui->bt_dev_count;
+#endif
+        if (bt_cnt <= 0) return;
+        int dir = (step > 0) ? 1 : -1;
+        int ns = ui->bt_list_scroll + dir;
+        if (ns < 0 || ns >= bt_cnt) {
+            if (!ui->reduced_motion) {
+                ui->bt_wheel_spring.velocity += (float)dir * 2.4f;
+                ui->bt_wheel_spring.active = true;
+            }
+            return;
+        }
+        ui->bt_list_scroll = ns;
+        if (ui->reduced_motion) m0_spring_snap(&ui->bt_wheel_spring, (float)ns);
+        else m0_spring_set_target(&ui->bt_wheel_spring, (float)ns);
+        ui->dirty = true;
         return;
     }
     if (ui->settings_page != M0_SET_CLOSED) {
@@ -3105,6 +3535,8 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     /* Settings hub defaults (Round 8, no A-B repeat) */
     ui->settings_page = M0_SET_CLOSED;
     ui->settings_cursor = 0;
+    ui->settings_adv_cursor = 0;
+    ui->eq_sel_band = 0;
     apply_eq_preset(ui, 0);
     ui->dac_filter = 0;
     ui->lr_balance = 0;
@@ -3156,8 +3588,8 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     ui->reader_mode = M0_RDR_CLOSED;
     ui->reader_book = 0;
     ui->reader_shelf_cursor = 0;
-    ui->reader_font_size = 1; /* 中 12px */
-    ui->reader_theme = 1;     /* 暖灰暗底 */
+    ui->reader_font_size = 2; /* 默认大字号 14px */
+    ui->reader_theme = 1;     /* 默认暖灰暗底 */
     ui->reader_page_count = 1;
     ui->reader_book_page[0] = 0;
     ui->reader_book_page[1] = 0;
@@ -3172,6 +3604,13 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     memset(ui->reader_bm_offset, 0, sizeof(ui->reader_bm_offset));
     memset(ui->reader_bm_page, 0, sizeof(ui->reader_bm_page));
     ui->reader_chap_drag_start = 0.0f;
+    ui->reader_from_apps = false;
+
+    /* Apps launcher + iPod Brick Breaker defaults */
+    ui->app_mode = M0_APP_CLOSED;
+    ui->apps_cursor = 0;
+    ui->brick_best = 0;
+    brick_new_game(ui);
 
     /* Round 9: wheel accel, On-The-Go quick menu, left-edge swipe back */
     ui->sim_time = 0.0f;
@@ -3226,8 +3665,12 @@ void m0_ui_init(m0_ui *ui, m0_font_provider font) {
     m0_spring_init_preset(&ui->lyrics_scroll_spring, 0.0f, M0_SPRING_SPATIAL_DEFAULT);
     m0_spring_init_preset(&ui->wheel_scroll_spring,   0.0f, M0_SPRING_SPATIAL_DEFAULT);
     m0_spring_init_preset(&ui->reader_chap_spring,    0.0f, M0_SPRING_SPATIAL_DEFAULT);
+    m0_spring_init_preset(&ui->reader_shelf_spring,   0.0f, M0_SPRING_SPATIAL_DEFAULT);
+    m0_spring_init_preset(&ui->apps_wheel_spring,     0.0f, M0_SPRING_SPATIAL_DEFAULT);
     m0_spring_init_preset(&ui->settings_wheel_spring, 0.0f, M0_SPRING_SPATIAL_DEFAULT);
     m0_spring_init_preset(&ui->settings_prefs_spring, 0.0f, M0_SPRING_SPATIAL_DEFAULT);
+    m0_spring_init_preset(&ui->settings_adv_spring,   0.0f, M0_SPRING_SPATIAL_DEFAULT);
+    m0_spring_init_preset(&ui->bt_wheel_spring,       0.0f, M0_SPRING_SPATIAL_DEFAULT);
     m0_spring_init_preset(&ui->queue_wheel_spring,    0.0f, M0_SPRING_SPATIAL_DEFAULT);
 
     m0_spring_init_preset(&ui->theme_spring,      1.0f, M0_SPRING_EFFECTS_DEFAULT);
@@ -3382,7 +3825,8 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 switch_track(ui, 1, 118.0f, false);
                 break;
             case M0_KEY_SPACE:
-                set_playing(ui, !ui->playing);
+                if (ui->app_mode == M0_APP_BRICK) brick_launch_or_restart(ui);
+                else set_playing(ui, !ui->playing);
                 break;
             case M0_KEY_POWER:
                 register_power_click(ui);
@@ -3427,8 +3871,12 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 execute_wheel_shortcut(ui, ui->wheel_tpl_action);
                 break;
             case M0_KEY_READER:
-                if (ui->reader_mode == M0_RDR_CLOSED) reader_open_shelf(ui);
-                else ui->reader_mode = M0_RDR_CLOSED;
+                if (ui->app_mode == M0_APP_CLOSED && ui->reader_mode == M0_RDR_CLOSED) apps_open_menu(ui);
+                else {
+                    ui->app_mode = M0_APP_CLOSED;
+                    ui->reader_mode = M0_RDR_CLOSED;
+                    ui->reader_from_apps = false;
+                }
                 break;
             case M0_KEY_TAB:
                 if (ui->settings_page != M0_SET_CLOSED) close_settings(ui);
@@ -3440,7 +3888,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     ui->pl_create_open = false;
                 } else if (ui->pl_picker_open) {
                     ui->pl_picker_open = false;
-                } else if (ui->reader_mode != M0_RDR_CLOSED) {
+                } else if (ui->reader_mode != M0_RDR_CLOSED || ui->app_mode != M0_APP_CLOSED) {
                     perform_edge_back(ui);
                 } else if (ui->onthego_open) {
                     ui->onthego_open = false;
@@ -3448,6 +3896,8 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     m0_spring_set_target(&ui->qs_spring, 0.0f);
                 } else if (ui->settings_page == M0_SET_PREFS) {
                     ui->settings_page = M0_SET_ROOT;
+                } else if (ui->settings_page == M0_SET_EQ) {
+                    ui->settings_page = M0_SET_AUDIO;
                 } else if (ui->settings_page > M0_SET_ROOT) {
                     ui->settings_page = M0_SET_PREFS;
                 } else if (ui->settings_page == M0_SET_ROOT) {
@@ -3574,6 +4024,30 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             return;
         }
 
+        /* 0b-app. Apps Launcher / Brick Breaker active */
+        if (ui->app_mode == M0_APP_MENU) {
+            if (ev->y < 38.0f && ev->x < 52.0f) {
+                ui->app_mode = M0_APP_CLOSED;
+                return;
+            }
+            if (ev->y >= 38.0f && ev->y <= 200.0f) {
+                ui->gest = M0_GEST_APPS_WHEEL;
+                ui->wheel_aux_drag_start = ui->apps_wheel_spring.value;
+                ui->apps_wheel_spring.active = false;
+            }
+            return;
+        }
+        if (ui->app_mode == M0_APP_BRICK) {
+            if (ev->y < 32.0f && ev->x < 44.0f) {
+                ui->app_mode = M0_APP_MENU;
+                m0_spring_snap(&ui->apps_wheel_spring, (float)ui->apps_cursor);
+                return;
+            }
+            ui->gest = M0_GEST_BRICK_PAD;
+            ui->wheel_aux_drag_start = ui->brick_paddle_x;
+            return;
+        }
+
         /* 0c. Pocket TXT Reader active */
         if (ui->reader_mode != M0_RDR_CLOSED) {
             if (ui->reader_mode == M0_RDR_CHAPTERS) {
@@ -3598,32 +4072,21 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 return;
             }
             if (ui->reader_mode == M0_RDR_SHELF) {
-                if (ev->y < 34.0f && ev->x < 48.0f) {
+                if (ev->y < 38.0f && ev->x < 52.0f) {
                     ui->reader_mode = M0_RDR_CLOSED;
-                } else if (ev->y >= 42.0f && ev->y <= 198.0f) {
-                    int bc = reader_total_books(ui);
-                    int win_start = (ui->reader_shelf_cursor / 2) * 2;
-                    int bi = win_start + (int)((ev->y - 42.0f) / 76.0f);
-                    if (bi >= 0 && bi < bc) {
-                        reader_open_book(ui, bi);
-                    }
+                } else if (ev->y >= 38.0f && ev->y <= 200.0f) {
+                    ui->gest = M0_GEST_RDR_SHELF;
+                    ui->wheel_aux_drag_start = ui->reader_shelf_spring.value;
+                    ui->reader_shelf_spring.active = false;
                 }
             } else if (ui->reader_mode == M0_RDR_MENU) {
-                if (ev->y >= 114.0f && ev->y <= 234.0f && ev->x >= 10.0f && ev->x <= 230.0f) {
-                    if (ev->y >= 120.0f && ev->y <= 145.0f) {
-                        int f = (int)((ev->x - 58.0f) / 54.0f);
-                        if (f >= 0 && f < 3) reader_set_font_size(ui, f);
-                    } else if (ev->y >= 148.0f && ev->y <= 173.0f) {
-                        int t = (int)((ev->x - 58.0f) / 54.0f);
-                        if (t >= 0 && t < 3) ui->reader_theme = t;
-                    } else if (ev->y >= 176.0f && ev->y <= 201.0f) {
-                        if (ev->x >= 58.0f && ev->x <= 104.0f) trigger_volume(ui, -4);
-                        else if (ev->x >= 174.0f && ev->x <= 222.0f) trigger_volume(ui, 4);
-                    } else if (ev->y >= 205.0f && ev->y <= 230.0f) {
-                        if (ev->x < 78.0f) {
+                if (ev->y >= 152.0f && ev->y <= 232.0f && ev->x >= 10.0f && ev->x <= 230.0f) {
+                    if (ev->y >= 194.0f && ev->y <= 228.0f) {
+                        if (ev->x < 81.0f) {
                             reader_refresh_all_totals(ui);
+                            m0_spring_snap(&ui->reader_shelf_spring, (float)ui->reader_shelf_cursor);
                             ui->reader_mode = M0_RDR_SHELF;
-                        } else if (ev->x < 150.0f) {
+                        } else if (ev->x < 155.0f) {
                             reader_toggle_bookmark(ui);
                         } else {
                             reader_open_chapters(ui);
@@ -3665,6 +4128,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             if (ev->y < 40.0f && ev->x < 56.0f) {
                 if (ui->settings_page == M0_SET_ROOT) close_settings(ui);
                 else if (ui->settings_page == M0_SET_PREFS) ui->settings_page = M0_SET_ROOT;
+                else if (ui->settings_page == M0_SET_EQ) ui->settings_page = M0_SET_AUDIO;
                 else ui->settings_page = M0_SET_PREFS;
                 return;
             }
@@ -3677,49 +4141,69 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 ui->wheel_aux_drag_start = ui->settings_prefs_spring.value;
                 ui->settings_prefs_spring.active = false;
             } else if (ui->settings_page == M0_SET_AUDIO) {
-                if (ev->y >= 34.0f && ev->y <= 60.0f) {
-                    int p = (int)((ev->x - 8.0f) / 37.3f);
-                    if (p >= 0 && p < 6) apply_eq_preset(ui, p);
-                } else if (ev->y >= 64.0f && ev->y <= 122.0f) {
-                    int b = (int)((ev->x - 14.0f) / 42.4f);
-                    if (b >= 0 && b < 5) {
-                        int v = (int)floorf(((110.0f - ev->y) / 42.0f) * 12.0f - 5.5f);
-                        if (v < -6) v = -6;
-                        if (v > 6) v = 6;
-                        ui->eq_bands[b] = v;
-                        ui->eq_preset = 5; /* 自定义 */
-                    }
-                } else if (ev->y >= 126.0f && ev->y <= 160.0f) {
+                if (ev->y >= 42.0f && ev->y <= 102.0f) {
+                    ui->settings_page = M0_SET_EQ;
+                } else if (ev->y >= 108.0f && ev->y <= 146.0f) {
                     ui->dac_filter = (ui->dac_filter + 1) % 2;
-                } else if (ev->y >= 164.0f && ev->y <= 198.0f) {
-                    float t = clampf((ev->x - 86.0f) / 114.0f, 0.0f, 1.0f);
+                } else if (ev->y >= 152.0f && ev->y <= 190.0f) {
+                    float t = clampf((ev->x - 82.0f) / 112.0f, 0.0f, 1.0f);
                     ui->lr_balance = (int)floorf(t * 12.0f - 5.5f);
                     if (ui->lr_balance < -6) ui->lr_balance = -6;
                     if (ui->lr_balance > 6) ui->lr_balance = 6;
-                } else if (ev->y >= 202.0f && ev->y <= 236.0f) {
+                } else if (ev->y >= 196.0f && ev->y <= 236.0f) {
                     ui->gapless = !ui->gapless;
                 }
+            } else if (ui->settings_page == M0_SET_EQ) {
+                if (ev->y >= 36.0f && ev->y <= 70.0f) {
+                    if (ev->x < 78.0f) {
+                        int p = (ui->eq_preset + 5) % 6;
+                        apply_eq_preset(ui, p);
+                    } else if (ev->x > 162.0f) {
+                        int p = (ui->eq_preset + 1) % 6;
+                        apply_eq_preset(ui, p);
+                    }
+                } else if (ev->y >= 74.0f && ev->y <= 186.0f && ev->x >= 10.0f && ev->x <= 230.0f) {
+                    int b = (int)((ev->x - 10.0f) / 44.0f);
+                    if (b < 0) b = 0;
+                    if (b > 4) b = 4;
+                    ui->eq_sel_band = b;
+                    ui->gest = M0_GEST_EQ_DRAG;
+                } else if (ev->y >= 192.0f && ev->y <= 234.0f) {
+                    int b = ui->eq_sel_band;
+                    if (b < 0 || b > 4) b = 0;
+                    if (ev->x < 82.0f) {
+                        if (ui->eq_bands[b] > -6) {
+                            ui->eq_bands[b]--;
+                            ui->eq_preset = 5;
+                        }
+                    } else if (ev->x > 158.0f) {
+                        if (ui->eq_bands[b] < 6) {
+                            ui->eq_bands[b]++;
+                            ui->eq_preset = 5;
+                        }
+                    }
+                }
             } else if (ui->settings_page == M0_SET_BT) {
-                if (ev->y < 36.0f && ev->x >= 170.0f) {
+                if (ev->y < 38.0f && ev->x >= 138.0f) {
                     ui->bt_scanning = true;
                     ui->bt_scan_requested = true;
                     ui->bt_scan_timer = 7.0f;
                     show_toast(ui, TR("正在扫描蓝牙设备...", "Scanning BT..."));
                 } else if (ev->y >= 38.0f && ev->y <= 68.0f) {
                     set_bt_mode(ui, (ev->x < 120.0f) ? M0_BT_TX : M0_BT_RX);
-                } else if (ev->y >= 74.0f && ev->y <= 104.0f) {
+                } else if (ev->y >= 72.0f && ev->y <= 100.0f) {
                     int c = (int)((ev->x - 10.0f) / 55.5f);
                     if (c >= 0 && c < 4) {
                         if (ui->bt_mode == M0_BT_RX && c == M0_BT_CODEC_APTX) {
-                            show_toast(ui, TR("aptX 仅支持发射模式", "aptX is Tx only"));
+                            show_toast(ui, TR("aptX 仅支持播放模式", "aptX is Play only"));
                         } else {
                             ui->bt_codec = (m0_bt_codec)c;
                         }
                     }
-                } else if (ev->y >= 110.0f && ev->y <= 236.0f) {
-                    /* Tap or vertical drag scrolls the device list; select happens on pointer-up tap only. */
+                } else if (ev->y >= 102.0f && ev->y <= 238.0f) {
                     ui->gest = M0_GEST_BT_LIST;
-                    ui->wheel_aux_drag_start = (float)ui->bt_list_scroll;
+                    ui->wheel_aux_drag_start = ui->bt_wheel_spring.value;
+                    ui->bt_wheel_spring.active = false;
                 }
             } else if (ui->settings_page == M0_SET_USB) {
                 if (ev->y >= 40.0f && ev->y <= 232.0f) {
@@ -3753,30 +4237,9 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     reset_default_settings(ui);
                 }
             } else if (ui->settings_page == M0_SET_ADVANCED) {
-                if (ev->y >= 38.0f && ev->y <= 68.0f) {
-                    ui->output_balanced = !ui->output_balanced;
-                    show_toast(ui, ui->output_balanced ? TR("4.4mm 平衡输出", "4.4mm Balanced") : TR("3.5mm 单端输出", "3.5mm SE"));
-                } else if (ev->y >= 72.0f && ev->y <= 102.0f) {
-                    ui->replaygain_mode = (ui->replaygain_mode + 1) % 3;
-                } else if (ev->y >= 106.0f && ev->y <= 136.0f) {
-                    ui->dsd_mode = (ui->dsd_mode + 1) % 3;
-                } else if (ev->y >= 140.0f && ev->y <= 170.0f) {
-                    if (ev->x < 120.0f) ui->jack_auto_pause = !ui->jack_auto_pause;
-                    else ui->sleep_poweroff = !ui->sleep_poweroff;
-                } else if (ev->y >= 174.0f && ev->y <= 204.0f) {
-                    ui->synclink_on = !ui->synclink_on;
-                    show_toast(ui, ui->synclink_on ? TR("Synclink 待反汇编接入", "Synclink WIP") : TR("Synclink 已关", "Synclink Off"));
-                } else if (ev->y >= 208.0f && ev->y <= 238.0f) {
-                    if (!ui->ota_available) {
-                        show_toast(ui, TR("未检测到 update.bin", "No update.bin"));
-                    } else if (!ui->ota_confirm_arm) {
-                        ui->ota_confirm_arm = true;
-                        show_toast(ui, TR("再点一次重启升级", "Tap again to update"));
-                    } else {
-                        ui->ota_confirm_arm = false;
-                        ui->ota_update_req = true;
-                    }
-                }
+                ui->gest = M0_GEST_SETTINGS_WHEEL;
+                ui->wheel_aux_drag_start = ui->settings_adv_spring.value;
+                ui->settings_adv_spring.active = false;
             } else if (ui->settings_page == M0_SET_WHEEL) {
                 if (ev->y >= 62.0f && ev->y <= 104.0f) {
                     int idx = (int)((ev->x - 10.0f) / 55.5f);
@@ -3892,11 +4355,13 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             return;
         }
 
-        /* Right-edge fast-jump scrub bar (lists with >=12 items): instant 0%->100% jump + letter HUD */
+        /* Crescent-arc fast-jump scrub bar (lists with >=12 items): instant 0%->100% jump + letter HUD */
         {
             int lcnt = current_list_item_count(ui);
-            if (lcnt >= 12 && ev->x >= 214.0f && ev->y >= 64.0f && ev->y <= 234.0f) {
-                float frac = clampf((ev->y - 68.0f) / 160.0f, 0.0f, 1.0f);
+            float ax = arc_ellipse_x(ev->y);
+            if (lcnt >= 12 && ev->y >= 30.0f && ev->y <= 214.0f &&
+                ev->x >= ax - 18.0f && ev->x <= ax + 10.0f) {
+                float frac = clampf((ev->y - ARC_SCRUB_Y0) / (ARC_SCRUB_Y1 - ARC_SCRUB_Y0), 0.0f, 1.0f);
                 int idx = (int)floorf(frac * (float)(lcnt - 1) + 0.5f);
                 ui->list_cursor = idx;
                 clamp_list_cursor(ui);
@@ -3930,8 +4395,10 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
 
         if (ui->gest == M0_GEST_SETTINGS_WHEEL) {
             bool is_root = (ui->settings_page == M0_SET_ROOT);
+            bool is_adv = (ui->settings_page == M0_SET_ADVANCED);
             int cnt = is_root ? 4 : 7;
-            m0_spring *sp = is_root ? &ui->settings_wheel_spring : &ui->settings_prefs_spring;
+            m0_spring *sp = is_root ? &ui->settings_wheel_spring
+                                    : (is_adv ? &ui->settings_adv_spring : &ui->settings_prefs_spring);
             float max_i = (float)(cnt - 1);
             float raw = ui->wheel_aux_drag_start - dy / 46.0f;
             if (raw < 0.0f) raw *= 0.35f;
@@ -3939,19 +4406,82 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
             sp->value = raw;
             int near_idx = (int)clampf(floorf(raw + 0.5f), 0.0f, max_i);
             if (is_root) ui->settings_cursor = near_idx;
+            else if (is_adv) ui->settings_adv_cursor = near_idx;
             else ui->settings_prefs_cursor = near_idx;
             return;
         }
 
+        if (ui->gest == M0_GEST_EQ_DRAG) {
+            int b = ui->eq_sel_band;
+            if (b >= 0 && b < 5) {
+                float t = clampf((162.0f - ev->y) / (162.0f - 90.0f), 0.0f, 1.0f);
+                int v = (int)floorf(t * 12.0f - 5.5f);
+                if (v < -6) v = -6;
+                if (v > 6) v = 6;
+                if (v != ui->eq_bands[b]) {
+                    ui->eq_bands[b] = v;
+                    ui->eq_preset = 5;
+                    ui->dirty = true;
+                }
+            }
+            return;
+        }
+
         if (ui->gest == M0_GEST_BT_LIST) {
+#if M0_ENABLE_DEMO_DATA
             int bt_cnt = ui->bt_real_active ? ui->bt_dev_count : 3;
-            int max_scroll = (bt_cnt > 3) ? bt_cnt - 3 : 0;
-            float raw = ui->wheel_aux_drag_start + (ui->down_y - ev->y) / 42.0f;
-            if (raw < 0.0f) raw = 0.0f;
-            if (raw > (float)max_scroll) raw = (float)max_scroll;
-            int ns = (int)floorf(raw + 0.5f);
-            if (ns != ui->bt_list_scroll) {
-                ui->bt_list_scroll = ns;
+#else
+            int bt_cnt = ui->bt_dev_count;
+#endif
+            if (bt_cnt <= 0) return;
+            float max_i = (float)(bt_cnt - 1);
+            float raw = ui->wheel_aux_drag_start - dy / 38.0f;
+            if (raw < 0.0f) raw *= 0.35f;
+            if (raw > max_i) raw = max_i + (raw - max_i) * 0.35f;
+            ui->bt_wheel_spring.value = raw;
+            int near_idx = (int)clampf(floorf(raw + 0.5f), 0.0f, max_i);
+            if (near_idx != ui->bt_list_scroll) {
+                ui->bt_list_scroll = near_idx;
+                ui->dirty = true;
+            }
+            return;
+        }
+
+        if (ui->gest == M0_GEST_APPS_WHEEL) {
+            float max_i = 1.0f;
+            float raw = ui->wheel_aux_drag_start - dy / 52.0f;
+            if (raw < 0.0f) raw *= 0.35f;
+            if (raw > max_i) raw = max_i + (raw - max_i) * 0.35f;
+            ui->apps_wheel_spring.value = raw;
+            int near_idx = (int)clampf(floorf(raw + 0.5f), 0.0f, max_i);
+            if (near_idx != ui->apps_cursor) {
+                ui->apps_cursor = near_idx;
+                ui->dirty = true;
+            }
+            return;
+        }
+
+        if (ui->gest == M0_GEST_BRICK_PAD) {
+            float nx = clampf(ui->wheel_aux_drag_start + dx, BRICK_WALL_L, BRICK_WALL_R - BRICK_PAD_W);
+            ui->brick_paddle_x = nx;
+            if (ui->brick_state == M0_BRICK_READY) {
+                ui->brick_ball_x = ui->brick_paddle_x + BRICK_PAD_W * 0.5f;
+            }
+            ui->dirty = true;
+            return;
+        }
+
+        if (ui->gest == M0_GEST_RDR_SHELF) {
+            int bc = reader_total_books(ui);
+            if (bc <= 0) return;
+            float max_i = (float)(bc - 1);
+            float raw = ui->wheel_aux_drag_start - dy / 52.0f;
+            if (raw < 0.0f) raw *= 0.35f;
+            if (raw > max_i) raw = max_i + (raw - max_i) * 0.35f;
+            ui->reader_shelf_spring.value = raw;
+            int near_idx = (int)clampf(floorf(raw + 0.5f), 0.0f, max_i);
+            if (near_idx != ui->reader_shelf_cursor) {
+                ui->reader_shelf_cursor = near_idx;
                 ui->dirty = true;
             }
             return;
@@ -3990,7 +4520,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
         if (ui->gest == M0_GEST_LIST_FAST_SCRUB) {
             int lcnt = current_list_item_count(ui);
             if (lcnt > 0) {
-                float frac = clampf((ev->y - 68.0f) / 160.0f, 0.0f, 1.0f);
+                float frac = clampf((ev->y - ARC_SCRUB_Y0) / (ARC_SCRUB_Y1 - ARC_SCRUB_Y0), 0.0f, 1.0f);
                 int idx = (int)floorf(frac * (float)(lcnt - 1) + 0.5f);
                 if (idx != ui->list_cursor) {
                     ui->list_cursor = idx;
@@ -4111,44 +4641,122 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
         float dy = ev->y - ui->down_y;
 
         switch (ui->gest) {
+            case M0_GEST_EQ_DRAG: {
+                break;
+            }
             case M0_GEST_BT_LIST: {
-                if (fabsf(dy) < 8.0f && fabsf(dx) < 8.0f) {
-                    int row = (int)((ev->y - 110.0f) / 41.0f);
-                    int d = ui->bt_list_scroll + row;
 #if M0_ENABLE_DEMO_DATA
-                    int max_d = ui->bt_real_active ? ui->bt_dev_count : 3;
+                int bt_cnt = ui->bt_real_active ? ui->bt_dev_count : 3;
 #else
-                    int max_d = ui->bt_dev_count;
+                int bt_cnt = ui->bt_dev_count;
 #endif
-                    if (row >= 0 && row < 3 && d >= 0 && d < max_d) {
-                        if (ui->bt_paired_idx == d) {
-                            ui->bt_paired_idx = -1;
-                            ui->bt_enabled = false;
-                            ui->bt_connecting = false;
-                            ui->bt_connected = false;
+                if (bt_cnt <= 0) break;
+                const float bt_cy = 158.0f;
+                if (fabsf(dy) < 8.0f && fabsf(dx) < 8.0f) {
+                    int hit = bt_wheel_hit_idx(ev->y, bt_cnt, ui->bt_wheel_spring.value, bt_cy);
+                    if (hit >= 0) {
+                        if (hit == ui->bt_list_scroll) {
+                            toggle_bt_device_at(ui, hit);
                         } else {
-                            ui->bt_paired_idx = d;
-                            ui->bt_enabled = true;
-                            ui->bt_connecting = true;
-                            ui->bt_connected = false;
-                            show_toast(ui, TR("正在连接蓝牙设备...", "Connecting BT..."));
+                            ui->bt_list_scroll = hit;
+                            if (ui->reduced_motion) m0_spring_snap(&ui->bt_wheel_spring, (float)hit);
+                            else m0_spring_set_target(&ui->bt_wheel_spring, (float)hit);
                         }
-                        ui->dirty = true;
+                    }
+                } else {
+                    float max_i = (float)(bt_cnt - 1);
+                    float proj = ui->bt_wheel_spring.value - ui->vel_y / 300.0f;
+                    int snap_idx = (int)clampf(floorf(proj + 0.5f), 0.0f, max_i);
+                    ui->bt_list_scroll = snap_idx;
+                    if (ui->reduced_motion) m0_spring_snap(&ui->bt_wheel_spring, (float)snap_idx);
+                    else {
+                        ui->bt_wheel_spring.velocity = clampf(-ui->vel_y / 38.0f, -18.0f, 18.0f);
+                        m0_spring_set_target(&ui->bt_wheel_spring, (float)snap_idx);
+                    }
+                }
+                break;
+            }
+            case M0_GEST_APPS_WHEEL: {
+                const float apps_cy = 122.0f;
+                if (fabsf(dy) < 8.0f && fabsf(dx) < 8.0f) {
+                    int hit = shelf_wheel_hit_idx(ev->y, 2, ui->apps_wheel_spring.value, apps_cy);
+                    if (hit >= 0) {
+                        if (hit == ui->apps_cursor) {
+                            apps_activate_item(ui, hit);
+                        } else {
+                            ui->apps_cursor = hit;
+                            if (ui->reduced_motion) m0_spring_snap(&ui->apps_wheel_spring, (float)hit);
+                            else m0_spring_set_target(&ui->apps_wheel_spring, (float)hit);
+                        }
+                    }
+                } else {
+                    float proj = ui->apps_wheel_spring.value - ui->vel_y / 320.0f;
+                    int snap_idx = (int)clampf(floorf(proj + 0.5f), 0.0f, 1.0f);
+                    ui->apps_cursor = snap_idx;
+                    if (ui->reduced_motion) m0_spring_snap(&ui->apps_wheel_spring, (float)snap_idx);
+                    else {
+                        ui->apps_wheel_spring.velocity = clampf(-ui->vel_y / 52.0f, -18.0f, 18.0f);
+                        m0_spring_set_target(&ui->apps_wheel_spring, (float)snap_idx);
+                    }
+                }
+                break;
+            }
+            case M0_GEST_BRICK_PAD: {
+                if (fabsf(dy) < 8.0f && fabsf(dx) < 8.0f) {
+                    brick_launch_or_restart(ui);
+                }
+                break;
+            }
+            case M0_GEST_RDR_SHELF: {
+                int bc = reader_total_books(ui);
+                if (bc <= 0) break;
+                const float shelf_cy = 120.0f;
+                if (fabsf(dy) < 8.0f && fabsf(dx) < 8.0f) {
+                    int hit = shelf_wheel_hit_idx(ev->y, bc, ui->reader_shelf_spring.value, shelf_cy);
+                    if (hit >= 0) {
+                        if (hit == ui->reader_shelf_cursor) {
+                            reader_open_book(ui, hit);
+                        } else {
+                            ui->reader_shelf_cursor = hit;
+                            if (ui->reduced_motion) m0_spring_snap(&ui->reader_shelf_spring, (float)hit);
+                            else m0_spring_set_target(&ui->reader_shelf_spring, (float)hit);
+                        }
+                    }
+                } else {
+                    float max_i = (float)(bc - 1);
+                    float proj = ui->reader_shelf_spring.value - ui->vel_y / 320.0f;
+                    int snap_idx = (int)clampf(floorf(proj + 0.5f), 0.0f, max_i);
+                    ui->reader_shelf_cursor = snap_idx;
+                    if (ui->reduced_motion) m0_spring_snap(&ui->reader_shelf_spring, (float)snap_idx);
+                    else {
+                        ui->reader_shelf_spring.velocity = clampf(-ui->vel_y / 52.0f, -18.0f, 18.0f);
+                        m0_spring_set_target(&ui->reader_shelf_spring, (float)snap_idx);
                     }
                 }
                 break;
             }
             case M0_GEST_SETTINGS_WHEEL: {
                 bool is_root = (ui->settings_page == M0_SET_ROOT);
+                bool is_adv = (ui->settings_page == M0_SET_ADVANCED);
                 int cnt = is_root ? 4 : 7;
-                m0_spring *sp = is_root ? &ui->settings_wheel_spring : &ui->settings_prefs_spring;
-                int *cur = is_root ? &ui->settings_cursor : &ui->settings_prefs_cursor;
+                m0_spring *sp = is_root ? &ui->settings_wheel_spring
+                                        : (is_adv ? &ui->settings_adv_spring : &ui->settings_prefs_spring);
+                int *cur = is_root ? &ui->settings_cursor
+                                   : (is_adv ? &ui->settings_adv_cursor : &ui->settings_prefs_cursor);
                 if (fabsf(dy) < 6.0f && fabsf(dx) < 6.0f) {
                     int hit = wheel_hit_idx(ev->y, cnt, sp->value, WHEEL_LENS_CY);
                     if (hit >= 0) {
                         if (hit == *cur) {
                             if (is_root) activate_settings_root_row(ui, hit);
-                            else ui->settings_page = (m0_settings_page)(hit + 1);
+                            else if (is_adv) activate_settings_adv_row(ui, hit);
+                            else {
+                                ui->settings_page = (m0_settings_page)(hit + 1);
+                                if (ui->settings_page == M0_SET_ADVANCED) {
+                                    m0_spring_snap(&ui->settings_adv_spring, (float)ui->settings_adv_cursor);
+                                } else if (ui->settings_page == M0_SET_BT) {
+                                    m0_spring_snap(&ui->bt_wheel_spring, (float)ui->bt_list_scroll);
+                                }
+                            }
                         } else {
                             *cur = hit;
                             if (ui->reduced_motion) m0_spring_snap(sp, (float)hit);
@@ -4238,12 +4846,15 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                 } else if (fabsf(dx) < 8.0f && fabsf(dy) < 8.0f) {
                     /* Quick tap near left edge falls back to expected top-bar back / reader prev page */
                     if (ui->reader_mode == M0_RDR_SHELF && ev->y < 34.0f) {
-                        ui->reader_mode = M0_RDR_CLOSED;
+                        perform_edge_back(ui);
+                    } else if (ui->app_mode != M0_APP_CLOSED && ev->y < 34.0f) {
+                        perform_edge_back(ui);
                     } else if (ui->reader_mode == M0_RDR_READING) {
                         reader_step_page(ui, -1);
                     } else if (ui->settings_page != M0_SET_CLOSED && ev->y < 34.0f) {
                         if (ui->settings_page == M0_SET_ROOT) close_settings(ui);
                         else if (ui->settings_page == M0_SET_PREFS) ui->settings_page = M0_SET_ROOT;
+                        else if (ui->settings_page == M0_SET_EQ) ui->settings_page = M0_SET_AUDIO;
                         else ui->settings_page = M0_SET_PREFS;
                     } else if (ui->queue_open && ev->y < 54.0f) {
                         set_queue_open(ui, false);
@@ -4322,7 +4933,7 @@ void m0_ui_handle_input(m0_ui *ui, const m0_input_event *ev, float dt) {
                     else cycle_auto_sleep(ui);
                 } else if (ev->y >= 198.0f && ev->y <= 235.0f) {
                     if (ev->x < 120.0f) open_settings(ui, M0_SET_ROOT);
-                    else reader_open_shelf(ui);
+                    else apps_open_menu(ui);
                 }
                 break;
             case M0_GEST_PENDING_NP: {
@@ -4651,8 +5262,9 @@ void m0_ui_update(m0_ui *ui, float dt) {
         }
     }
 
-    /* Auto-sleep idle screen lock timer (exempt Pocket TXT Reader so reading never dims out) */
-    if (!ui->screen_locked && ui->auto_sleep_sec > 0 && ui->reader_mode == M0_RDR_CLOSED) {
+    /* Auto-sleep idle screen lock timer (exempt Reader & Brick Breaker so screen never dims out) */
+    if (!ui->screen_locked && ui->auto_sleep_sec > 0 &&
+        ui->reader_mode == M0_RDR_CLOSED && ui->app_mode == M0_APP_CLOSED) {
         ui->idle_timer += dt;
         if (ui->idle_timer >= (float)ui->auto_sleep_sec) {
             ui->screen_locked = true;
@@ -4915,8 +5527,13 @@ void m0_ui_update(m0_ui *ui, float dt) {
     m0_spring_step(&ui->lyrics_scroll_spring, dt);
     m0_spring_step(&ui->wheel_scroll_spring, dt);
     m0_spring_step(&ui->reader_chap_spring, dt);
+    m0_spring_step(&ui->reader_shelf_spring, dt);
+    m0_spring_step(&ui->apps_wheel_spring, dt);
     m0_spring_step(&ui->settings_wheel_spring, dt);
+    brick_step_physics(ui, dt);
     m0_spring_step(&ui->settings_prefs_spring, dt);
+    m0_spring_step(&ui->settings_adv_spring, dt);
+    m0_spring_step(&ui->bt_wheel_spring, dt);
     m0_spring_step(&ui->queue_wheel_spring, dt);
 
     /* Effects springs (critically damped, zero overshoot) */
@@ -4977,12 +5594,12 @@ static void render_status_bar(m0_ui *ui, float alpha) {
     m0_gfx_draw_utf8(g, 10.0f, 5.5f, 58.0f, clk, 14, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_surface, alpha), M0_ALIGN_LEFT);
 
-    /* Right cluster: Bluetooth + 5-segment ring battery (emerald + bolt when charging) */
+    /* Right cluster: Bluetooth + 7-segment ring battery (emerald + bolt when charging) */
     uint32_t bt_col = ui->bt_enabled ? th->primary : th->outline_variant;
-    m0_icon_bluetooth(g, 203.0f, 13.0f, 10.5f, with_alpha(bt_col, alpha));
+    m0_icon_bluetooth(g, 203.0f, M0_BAT_RING_CY, 10.5f, with_alpha(bt_col, alpha));
 
-    uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.34f);
-    m0_icon_battery_ring(g, 222.0f, 13.0f, 5.8f, 2.0f, ui->battery_pct, ui->charging,
+    uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.48f);
+    m0_icon_battery_ring(g, M0_BAT_RING_CX, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
                          with_alpha(th->on_surface, alpha),
                          with_alpha(bat_track, alpha),
                          with_alpha(0xFFFF6B57u, alpha),
@@ -5002,12 +5619,12 @@ static void render_np_status_corners(m0_ui *ui, float alpha) {
     m0_gfx_draw_utf8(g, 10.0f, 5.5f, 56.0f, clk, 14, M0_WEIGHT_SEMIBOLD,
                      with_alpha(0xFFFFFFFFu, 0.92f * alpha), M0_ALIGN_LEFT);
 
-    /* Right Bluetooth + 5-segment ring battery aligned with global status bar */
+    /* Right Bluetooth + 7-segment ring battery aligned with global status bar */
     uint32_t bt_col = ui->bt_enabled ? with_alpha(0xFFFFFFFFu, 0.92f * alpha) : with_alpha(th->outline_variant, alpha);
-    m0_icon_bluetooth(g, 203.0f, 13.0f, 10.0f, bt_col);
+    m0_icon_bluetooth(g, 203.0f, M0_BAT_RING_CY, 10.0f, bt_col);
 
     uint32_t bat_track = with_alpha(0xFFFFFFFFu, 0.30f * alpha);
-    m0_icon_battery_ring(g, 222.0f, 13.0f, 5.8f, 2.0f, ui->battery_pct, ui->charging,
+    m0_icon_battery_ring(g, M0_BAT_RING_CX, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
                          with_alpha(0xFFFFFFFFu, alpha),
                          bat_track,
                          with_alpha(0xFFFF6B57u, alpha),
@@ -5536,6 +6153,34 @@ static void render_wheel_perspective_list(m0_ui *ui, float panel_alpha, float tr
     }
 }
 
+static void draw_arc_scrollbar(m0_gfx *g, const m0_theme *th, int lcnt, float scroll_val,
+                               float panel_alpha, float arc_shift_x, bool scrubbing) {
+    if (lcnt < 12 || panel_alpha <= 0.08f) return;
+    float track_a = (scrubbing ? 0.36f : 0.18f) * panel_alpha;
+    float track_r = scrubbing ? 1.8f : 1.0f;
+    uint32_t track_col = with_alpha(th->on_surface_variant, track_a);
+    for (float y = ARC_SCRUB_Y0; y <= ARC_SCRUB_Y1; y += 2.0f) {
+        float ax = arc_ellipse_x(y) + arc_shift_x;
+        if (ax >= -4.0f && ax <= (float)M0_W + 4.0f) {
+            m0_gfx_fill_circle(g, ax, y, track_r, track_col);
+        }
+    }
+    float span = ARC_SCRUB_Y1 - ARC_SCRUB_Y0;
+    float thumb_h = scrubbing ? 32.0f : 24.0f;
+    float frac = (lcnt > 1) ? clampf(scroll_val / (float)(lcnt - 1), 0.0f, 1.0f) : 0.0f;
+    float ty0 = ARC_SCRUB_Y0 + frac * (span - thumb_h);
+    float ty1 = ty0 + thumb_h;
+    float thumb_r = scrubbing ? 3.2f : 2.2f;
+    uint32_t thumb_col = with_alpha(scrubbing ? th->primary : th->on_surface,
+                                    (scrubbing ? 0.96f : 0.68f) * panel_alpha);
+    for (float y = ty0; y <= ty1; y += 1.0f) {
+        float ax = arc_ellipse_x(y) + arc_shift_x;
+        if (ax >= -4.0f && ax <= (float)M0_W + 4.0f) {
+            m0_gfx_fill_circle(g, ax, y, thumb_r, thumb_col);
+        }
+    }
+}
+
 static void render_list_background(m0_ui *ui, float trans_t) {
     /* Once fully settled in Now Playing, let render_now_playing_and_morph paint the single cover pass */
     if (trans_t >= 0.999f) return;
@@ -5553,28 +6198,13 @@ static void render_list_background(m0_ui *ui, float trans_t) {
 
     m0_gfx_reset_clip(g);
     render_wheel_perspective_list(ui, panel_alpha, trans_t, arc_shift_x);
+    /* Crescent-arc fast-jump scrollbar replacing the off-center straight right bar */
+    draw_arc_scrollbar(g, &ui->theme_cur, current_list_item_count(ui),
+                       ui->wheel_scroll_spring.value, panel_alpha, arc_shift_x,
+                       ui->gest == M0_GEST_LIST_FAST_SCRUB);
     render_status_bar(ui, bar_alpha);
     if (ui->filter_mode != M0_FILTER_NONE) {
         render_library_header(ui, pill_alpha);
-    }
-    /* Right-edge fast-jump scrub indicator for long lists (>=12 items) */
-    {
-        int lcnt = current_list_item_count(ui);
-        if (lcnt >= 12 && panel_alpha > 0.08f) {
-            bool scrubbing = (ui->gest == M0_GEST_LIST_FAST_SCRUB);
-            float track_x = (scrubbing ? 232.0f : 234.0f) + arc_shift_x;
-            float track_w = scrubbing ? 4.5f : 2.5f;
-            float track_y = 68.0f;
-            float track_h = 160.0f;
-            float frac = (lcnt > 1) ? clampf(ui->wheel_scroll_spring.value / (float)(lcnt - 1), 0.0f, 1.0f) : 0.0f;
-            float thumb_h = scrubbing ? 26.0f : 18.0f;
-            float thumb_y = track_y + frac * (track_h - thumb_h);
-            m0_gfx_fill_rrect(g, track_x, track_y, track_w, track_h, track_w * 0.5f,
-                              with_alpha(ui->theme_cur.on_surface_variant, (scrubbing ? 0.34f : 0.16f) * panel_alpha));
-            m0_gfx_fill_rrect(g, track_x, thumb_y, track_w, thumb_h, track_w * 0.5f,
-                              with_alpha(scrubbing ? ui->theme_cur.primary : ui->theme_cur.on_surface,
-                                         (scrubbing ? 0.96f : 0.55f) * panel_alpha));
-        }
     }
     render_arc_tab_pill(ui, pill_alpha, pill_shift_x);
 }
@@ -6241,7 +6871,7 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
     uint32_t bt_bg = ui->bt_enabled ? th->primary_container : th->surface_high;
     uint32_t bt_fg = ui->bt_enabled ? th->on_primary_container : th->on_surface;
     uint32_t bt_sub = ui->bt_enabled ? th->primary : th->on_surface_variant;
-    const char *bt_txt = !ui->bt_enabled ? TR("已关闭", "Off") : (ui->bt_mode == M0_BT_RX ? TR("接收 Rx", "Rx Mode") : TR("发射 Tx", "Tx Mode"));
+    const char *bt_txt = !ui->bt_enabled ? TR("已关闭", "Off") : (ui->bt_mode == M0_BT_RX ? TR("解码", "DAC") : TR("播放", "Play"));
     m0_gfx_fill_rrect(g, 10.0f, 34.0f + off_y, 106.0f, 54.0f, 15.0f, with_alpha(bt_bg, qs_t));
     m0_icon_bluetooth(g, 25.0f, 50.0f + off_y, 13.0f, with_alpha(bt_sub, qs_t));
     m0_gfx_draw_utf8(g, 38.0f, 41.0f + off_y, 70.0f, TR("蓝牙", "BT"), 16, M0_WEIGHT_SEMIBOLD,
@@ -6318,7 +6948,7 @@ static void render_quick_settings(m0_ui *ui, float qs_raw) {
     m0_icon_chevron_right(g, 99.0f, 216.0f + off_y, 9.5f, with_alpha(th->on_surface_variant, qs_t));
 
     m0_gfx_fill_rrect(g, 124.0f, 199.0f + off_y, 106.0f, 34.0f, 14.0f, with_alpha(th->primary_container, qs_t));
-    m0_gfx_draw_utf8(g, 177.0f, 207.5f + off_y, 92.0f, TR("阅读器", "Reader"), 16, M0_WEIGHT_SEMIBOLD,
+    m0_gfx_draw_utf8(g, 177.0f, 207.5f + off_y, 92.0f, TR("软件", "Apps"), 16, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_primary_container, qs_t), M0_ALIGN_CENTER);
 
     m0_gfx_fill_rrect(g, 104.0f, 236.0f + off_y, 32.0f, 2.4f, 1.2f, with_alpha(th->outline_variant, qs_t));
@@ -6756,21 +7386,21 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
     m0_gfx_fill_rrect(g, 8.0f + off_x, 5.0f, 30.0f, 30.0f, 15.0f, with_alpha(th->surface_high, s_t));
     m0_icon_back_arrow(g, 23.0f + off_x, 20.0f, 12.0f, with_alpha(th->on_surface, s_t));
 
-    const char *hdr_titles[9] = {TR("系统设置", "Settings"), TR("声音与播放", "Sound & Play"), TR("蓝牙与解码", "BT & DAC"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys"), TR("高级与更新", "Advanced"), TR("声音与功能", "Sound & Tools")};
+    const char *hdr_titles[10] = {TR("系统设置", "Settings"), TR("声音与播放", "Sound & Play"), TR("蓝牙", "Bluetooth"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys"), TR("高级与更新", "Advanced"), TR("声音与功能", "Sound & Tools"), TR("均衡器", "Equalizer")};
     int pg = (int)ui->settings_page;
-    if (pg < 0 || pg > 8) pg = 0;
-    m0_gfx_draw_utf8(g, 46.0f + off_x, 9.0f, 146.0f, hdr_titles[pg], 18, M0_WEIGHT_SEMIBOLD,
+    if (pg < 0 || pg > 9) pg = 0;
+    m0_gfx_draw_utf8(g, 46.0f + off_x, 9.0f, (pg == M0_SET_BT) ? 94.0f : 146.0f, hdr_titles[pg], 18, M0_WEIGHT_SEMIBOLD,
                      with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
 
     if (pg == M0_SET_BT) {
-        m0_gfx_fill_rrect(g, 180.0f + off_x, 8.0f, 50.0f, 22.0f, 11.0f,
+        m0_gfx_fill_rrect(g, 144.0f + off_x, 6.0f, 86.0f, 28.0f, 14.0f,
                           with_alpha(ui->bt_scanning ? th->primary_container : th->surface_high, s_t));
-        m0_gfx_draw_utf8(g, 205.0f + off_x, 12.0f, 44.0f, ui->bt_scanning ? TR("扫描中", "Scanning") : TR("扫描", "Scan"),
-                         12, M0_WEIGHT_MEDIUM,
-                         with_alpha(ui->bt_scanning ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_CENTER);
+        m0_gfx_draw_utf8(g, 187.0f + off_x, 12.0f, 78.0f, ui->bt_scanning ? TR("扫描中", "Scanning") : TR("扫描", "Scan"),
+                         14, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(ui->bt_scanning ? th->primary : th->on_surface, s_t), M0_ALIGN_CENTER);
     } else {
-        uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.34f);
-        m0_icon_battery_ring(g, 220.0f + off_x, 20.0f, 5.8f, 2.0f, ui->battery_pct, ui->charging,
+        uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.48f);
+        m0_icon_battery_ring(g, M0_BAT_RING_CX + off_x, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
                              with_alpha(th->on_surface, s_t),
                              with_alpha(bat_track, s_t),
                              with_alpha(0xFFFF6B57u, s_t),
@@ -6861,7 +7491,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
             float dy = WHEEL_LENS_CY + ((float)i - 1.5f) * 10.0f;
             bool act = (i == cur);
             uint32_t dc = (i == 2) ? 0xFFFF8A80u : ((i == 3) ? 0xFF8EC5FFu : th->primary);
-            m0_gfx_fill_circle(g, 232.0f + off_x, dy, act ? 2.6f : 1.5f,
+            m0_gfx_fill_circle(g, 233.0f + off_x, dy, act ? 2.4f : 1.4f,
                                with_alpha(act ? dc : th->outline_variant, s_t * (act ? 1.0f : 0.65f)));
         }
     } else if (pg == M0_SET_PREFS) {
@@ -6869,7 +7499,7 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         static const char *row_t[7] = {TR("声音与播放", "Sound & Play"), TR("蓝牙与解码", "BT & DAC"), TR("USB 连接模式", "USB Mode"), TR("曲库与偏好", "Library"), TR("系统与时间", "System"), TR("滚轮快捷键", "Wheel Keys"), TR("高级与更新", "Advanced")};
         char row_s[7][40];
         snprintf(row_s[0], sizeof(row_s[0]), "EQ %s", g_eq_preset_names[ui->eq_preset]);
-        snprintf(row_s[1], sizeof(row_s[1]), "%s · %s", ui->bt_mode == M0_BT_RX ? "Rx" : "Tx", g_bt_codec_names[ui->bt_codec]);
+        snprintf(row_s[1], sizeof(row_s[1]), "%s · %s", ui->bt_mode == M0_BT_RX ? TR("解码", "DAC") : TR("播放", "Play"), g_bt_codec_names[ui->bt_codec]);
         snprintf(row_s[2], sizeof(row_s[2]), "%s",
                  ui->usb_mode == M0_USB_STORAGE ? TR("U 盘传歌", "Storage") : (ui->usb_mode == M0_USB_DAC ? "USB DAC" : TR("数字输出", "USB Out")));
         snprintf(row_s[3], sizeof(row_s[3]), TR("续播%s", "Resume %s"), ui->resume_playback ? TR("开启", "On") : TR("关闭", "Off"));
@@ -6926,144 +7556,238 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         for (int i = 0; i < 7; i++) {
             float dy = WHEEL_LENS_CY + ((float)i - 3.0f) * 8.5f;
             bool act = (i == ui->settings_prefs_cursor);
-            m0_gfx_fill_circle(g, 232.0f + off_x, dy, act ? 2.6f : 1.5f,
+            m0_gfx_fill_circle(g, 233.0f + off_x, dy, act ? 2.4f : 1.4f,
                                with_alpha(act ? th->primary : th->outline_variant, s_t * (act ? 1.0f : 0.65f)));
         }
     } else if (pg == M0_SET_ADVANCED) {
         static const char *rg_lbl[3] = {TR("关", "Off"), TR("曲目", "Track"), TR("专辑", "Album")};
         static const char *dsd_lbl[3] = {"D2P", "DoP", "Native"};
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 38.0f, 220.0f, 30.0f, 12.0f,
-                          with_alpha(ui->output_balanced ? th->primary_container : th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 45.0f, 130.0f, TR("输出端口", "Output"), 14, M0_WEIGHT_SEMIBOLD,
-                         with_alpha(ui->output_balanced ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_LEFT);
-        m0_gfx_draw_utf8(g, 220.0f + off_x, 45.0f, 96.0f, ui->output_balanced ? "4.4mm BAL" : "3.5mm SE", 13, M0_WEIGHT_MEDIUM,
-                         with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 72.0f, 220.0f, 30.0f, 12.0f, with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 79.0f, 130.0f, "ReplayGain", 14, M0_WEIGHT_SEMIBOLD,
-                         with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
-        m0_gfx_draw_utf8(g, 220.0f + off_x, 79.0f, 80.0f, rg_lbl[ui->replaygain_mode % 3], 13, M0_WEIGHT_MEDIUM,
-                         with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 106.0f, 220.0f, 30.0f, 12.0f, with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 113.0f, 130.0f, TR("DSD 输出", "DSD Mode"), 14, M0_WEIGHT_SEMIBOLD,
-                         with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
-        m0_gfx_draw_utf8(g, 220.0f + off_x, 113.0f, 80.0f, dsd_lbl[ui->dsd_mode % 3], 13, M0_WEIGHT_MEDIUM,
-                         with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 140.0f, 106.0f, 30.0f, 12.0f,
-                          with_alpha(ui->jack_auto_pause ? th->primary_container : th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 63.0f + off_x, 147.0f, 96.0f, ui->jack_auto_pause ? TR("拔耳机停:开", "Jack:On") : TR("拔耳机停:关", "Jack:Off"),
-                         12, M0_WEIGHT_MEDIUM,
-                         with_alpha(ui->jack_auto_pause ? th->on_primary_container : th->on_surface_variant, s_t), M0_ALIGN_CENTER);
-        m0_gfx_fill_rrect(g, 124.0f + off_x, 140.0f, 106.0f, 30.0f, 12.0f,
-                          with_alpha(ui->sleep_poweroff ? th->primary_container : th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 177.0f + off_x, 147.0f, 96.0f, ui->sleep_poweroff ? TR("定时关机:开", "SlpOff:On") : TR("定时关机:关", "SlpOff:Off"),
-                         12, M0_WEIGHT_MEDIUM,
-                         with_alpha(ui->sleep_poweroff ? th->on_primary_container : th->on_surface_variant, s_t), M0_ALIGN_CENTER);
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 174.0f, 220.0f, 30.0f, 12.0f, with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 181.0f, 130.0f, "Synclink", 14, M0_WEIGHT_SEMIBOLD,
-                         with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
-        m0_gfx_draw_utf8(g, 220.0f + off_x, 181.0f, 90.0f, ui->synclink_on ? TR("待接入", "WIP") : TR("关", "Off"), 13, M0_WEIGHT_MEDIUM,
-                         with_alpha(ui->synclink_on ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_RIGHT);
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 208.0f, 220.0f, 30.0f, 12.0f,
-                          with_alpha(ui->ota_confirm_arm ? th->primary_container : th->surface_high, s_t));
-        m0_gfx_draw_utf8(g, 120.0f + off_x, 215.0f, 204.0f,
-                         !ui->ota_available ? TR("TF 卡升级（未发现包）", "OTA (No update.bin)")
-                                            : (ui->ota_confirm_arm ? TR("再点确认重启升级", "Tap again: Reboot OTA")
-                                                                   : TR("TF 卡固件升级", "TF Firmware Update")),
-                         12, M0_WEIGHT_SEMIBOLD,
-                         with_alpha(ui->ota_confirm_arm ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_CENTER);
+        const char *adv_t[7] = {
+            TR("输出端口", "Output Port"),
+            "ReplayGain",
+            TR("DSD 输出", "DSD Output"),
+            TR("拔耳机暂停", "Jack Pause"),
+            TR("定时关机", "Sleep Off"),
+            "Synclink",
+            TR("TF 卡升级", "TF Update")
+        };
+        const char *adv_s[7] = {
+            ui->output_balanced ? "4.4mm BAL" : "3.5mm SE",
+            rg_lbl[ui->replaygain_mode % 3],
+            dsd_lbl[ui->dsd_mode % 3],
+            ui->jack_auto_pause ? TR("已开启", "On") : TR("已关闭", "Off"),
+            ui->sleep_poweroff ? TR("到时关机", "Power Off") : TR("暂停锁屏", "Pause & Lock"),
+            ui->synclink_on ? TR("待接入", "WIP") : TR("关", "Off"),
+            !ui->ota_available ? TR("未发现 update.bin", "No update.bin")
+                               : (ui->ota_confirm_arm ? TR("再点确认升级", "Tap again: Update")
+                                                      : TR("点按重启升级", "Tap to update"))
+        };
+        float scroll_idx = ui->settings_adv_spring.value;
+        uint32_t lens_bg = wheel_lens_bg_color(th);
+        m0_gfx_fill_radial_glow(g, 120.0f + off_x, WHEEL_LENS_CY, 108.0f, th->ambient_glow, 0.14f * s_t);
+        m0_gfx_fill_rrect(g, WHEEL_LENS_X + off_x, WHEEL_LENS_Y, WHEEL_LENS_W, WHEEL_LENS_H,
+                          WHEEL_LENS_R, with_alpha(lens_bg, s_t));
+
+        m0_gfx_set_clip(g, 0, 38, M0_W, M0_H);
+        for (int i = 0; i < 7; i++) {
+            float delta = (float)i - scroll_idx;
+            float d = fabsf(delta);
+            if (d >= 2.35f) continue;
+            float cy = WHEEL_LENS_CY + wheel_row_dy(delta);
+            float edge_top = smoothstepf(38.0f, 50.0f, cy);
+            float edge_bot = smoothstepf((float)M0_H - 2.0f, (float)M0_H - 16.0f, cy);
+            float row_a = wheel_row_alpha(d) * edge_top * edge_bot * s_t;
+            if (row_a <= 0.015f) continue;
+
+            int font_px = wheel_row_font_px(d);
+            bool in_lens = (font_px >= 20);
+            m0_font_weight w = in_lens ? M0_WEIGHT_SEMIBOLD : ((font_px >= 18) ? M0_WEIGHT_MEDIUM : M0_WEIGHT_REGULAR);
+            float indent = clampf(d, 0.0f, 2.0f) * 8.0f;
+            float tx = 22.0f + indent + off_x;
+            if (in_lens) {
+                float title_y = lerpf(cy - 12.0f, cy - 22.0f, smoothstepf(0.45f, 0.12f, d));
+                m0_gfx_draw_utf8(g, tx, title_y, 174.0f, adv_t[i],
+                                 font_px, w, with_alpha(th->on_primary_container, row_a), M0_ALIGN_LEFT);
+                float sub_a = smoothstepf(0.45f, 0.12f, d) * row_a;
+                if (sub_a > 0.02f) {
+                    uint32_t sub_col = ui_blend_rgb(lens_bg, th->primary, 0.90f);
+                    m0_gfx_draw_utf8(g, tx, cy + 4.0f, 186.0f, adv_s[i], 14, M0_WEIGHT_MEDIUM,
+                                     with_alpha(sub_col, sub_a), M0_ALIGN_LEFT);
+                }
+            } else {
+                uint32_t col = (font_px >= 18)
+                                   ? m0_color_lerp_oklab(th->surface, th->on_surface, 0.90f)
+                                   : th->on_surface_variant;
+                float title_y = cy - (float)font_px * 0.58f;
+                m0_gfx_draw_utf8(g, tx, title_y, 200.0f - indent, adv_t[i],
+                                 font_px, w, with_alpha(col, row_a), M0_ALIGN_LEFT);
+            }
+        }
+        m0_gfx_reset_clip(g);
+        m0_gfx_fill_vfade(g, off_x, 38.0f, M0_W, 10.0f, th->surface, 0.45f * s_t, 0.0f);
+        m0_gfx_fill_vfade(g, off_x, M0_H - 12.0f, M0_W, 12.0f, th->surface, 0.0f, 0.48f * s_t);
+        for (int i = 0; i < 7; i++) {
+            float dy = WHEEL_LENS_CY + ((float)i - 3.0f) * 8.5f;
+            bool act = (i == ui->settings_adv_cursor);
+            m0_gfx_fill_circle(g, 233.0f + off_x, dy, act ? 2.4f : 1.4f,
+                               with_alpha(act ? th->primary : th->outline_variant, s_t * (act ? 1.0f : 0.65f)));
+        }
     } else if (pg == M0_SET_AUDIO) {
-        /* 6 EQ preset chips (24px tall, 12px text) */
-        for (int p = 0; p < 6; p++) {
-            float cx = 8.0f + (float)p * 37.5f + off_x;
-            bool act = (ui->eq_preset == p);
-            m0_gfx_fill_rrect(g, cx, 36.0f, 35.0f, 24.0f, 11.0f,
-                              with_alpha(act ? th->primary_container : th->surface_container, s_t));
-            m0_gfx_draw_utf8(g, cx + 17.5f, 41.0f, 35.0f, p == 5 ? TR("自定", "Cust") : g_eq_preset_names[p],
-                             12, act ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
-                             with_alpha(act ? th->on_primary_container : th->on_surface_variant, s_t),
-                             M0_ALIGN_CENTER);
-        }
-
-        /* 5-band chunky MD3E vertical EQ bars (-6..+6 dB) with 12px freq labels */
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 64.0f, 220.0f, 58.0f, 14.0f,
+        /* Card 1: Roomy EQ summary card -> tap opens dedicated large-control M0_SET_EQ page */
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 42.0f, 220.0f, 58.0f, 15.0f,
                           with_alpha(th->surface_container, s_t));
-        for (int b = 0; b < 5; b++) {
-            float bx = 33.0f + (float)b * 43.5f + off_x;
-            float y_top = 70.0f, y_bot = 104.0f, y_mid = 87.0f;
-            m0_gfx_fill_rrect(g, bx - 4.5f, y_top, 9.0f, y_bot - y_top, 4.5f,
-                              with_alpha(th->surface_highest, s_t));
-            float norm = (float)ui->eq_bands[b] / 6.0f;
-            float y_val = y_mid - norm * 15.0f;
-            float seg_y0 = (y_val < y_mid) ? y_val : y_mid;
-            float seg_h = fabsf(y_mid - y_val);
-            if (seg_h < 4.0f) { seg_y0 = y_mid - 2.0f; seg_h = 4.0f; }
-            m0_gfx_fill_rrect(g, bx - 4.5f, seg_y0, 9.0f, seg_h, 4.5f, with_alpha(th->primary, s_t));
-            m0_gfx_fill_circle(g, bx, y_val, 5.0f, with_alpha(th->on_primary_container, s_t));
-            m0_gfx_draw_utf8(g, bx, 106.0f, 38.0f, g_eq_band_labels[b], 12, M0_WEIGHT_MEDIUM,
-                             with_alpha(th->on_surface_variant, s_t), M0_ALIGN_CENTER);
-        }
-
-        /* DAC Digital Filter pill (34px tall, 14px text) */
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 126.0f, 220.0f, 34.0f, 13.0f,
-                          with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 135.0f, 80.0f, TR("滤波", "Filter"), 14, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 49.0f, 100.0f, TR("均衡器", "EQ"), 16, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
-        m0_gfx_draw_utf8(g, 220.0f + off_x, 135.0f, 150.0f, g_dac_filters[ui->dac_filter != 0 ? 1 : 0], 14, M0_WEIGHT_MEDIUM,
+        m0_gfx_draw_utf8(g, 206.0f + off_x, 50.0f, 100.0f, g_eq_preset_names[ui->eq_preset % 6], 14, M0_WEIGHT_MEDIUM,
+                         with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
+        m0_icon_chevron_right(g, 217.0f + off_x, 58.0f, 9.0f, with_alpha(th->on_surface_variant, s_t));
+        /* Read-only 5-band vertical bar preview clearly depicting the EQ contour */
+        m0_gfx_fill_rrect(g, 20.0f + off_x, 83.0f, 200.0f, 1.5f, 0.75f,
+                          with_alpha(th->outline_variant, s_t * 0.50f));
+        for (int b = 0; b < 5; b++) {
+            float bx = 36.0f + (float)b * 42.0f + off_x;
+            float norm = (float)ui->eq_bands[b] / 6.0f;
+            float y_val = 83.5f - norm * 9.5f;
+            float bar_y0 = (y_val < 83.5f) ? y_val : 83.5f;
+            float bar_h = fabsf(y_val - 83.5f);
+            if (bar_h < 3.0f) { bar_y0 = 82.0f; bar_h = 3.0f; }
+            m0_gfx_fill_rrect(g, bx - 6.0f, bar_y0, 12.0f, bar_h, 3.0f,
+                              with_alpha(ui->eq_preset == 0 ? th->on_surface_variant : th->primary, s_t * 0.92f));
+            m0_gfx_fill_circle(g, bx, y_val, 3.2f,
+                               with_alpha(ui->eq_preset == 0 ? th->on_surface_variant : th->on_primary_container, s_t));
+        }
+
+        /* Card 2: DAC Digital Filter pill (38px tall, 14px text) */
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 108.0f, 220.0f, 38.0f, 13.0f,
+                          with_alpha(th->surface_container, s_t));
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 119.0f, 80.0f, TR("滤波", "Filter"), 14, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
+        m0_gfx_draw_utf8(g, 220.0f + off_x, 119.0f, 150.0f, g_dac_filters[ui->dac_filter != 0 ? 1 : 0], 14, M0_WEIGHT_MEDIUM,
                          with_alpha(th->primary, s_t), M0_ALIGN_RIGHT);
 
-        /* L/R Channel Balance slider (34px tall, 14px text) */
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 164.0f, 220.0f, 34.0f, 13.0f,
+        /* Card 3: L/R Channel Balance slider (38px tall, larger knob) */
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 152.0f, 220.0f, 38.0f, 13.0f,
                           with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 173.0f, 64.0f, TR("平衡", "Bal"), 14, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 163.0f, 64.0f, TR("平衡", "Bal"), 14, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
-        m0_gfx_fill_rrect(g, 82.0f + off_x, 178.0f, 112.0f, 6.0f, 3.0f,
+        m0_gfx_fill_rrect(g, 82.0f + off_x, 168.0f, 112.0f, 6.0f, 3.0f,
                           with_alpha(th->surface_highest, s_t));
         float bal_cx = 138.0f + ((float)ui->lr_balance / 6.0f) * 50.0f + off_x;
-        m0_gfx_fill_rrect(g, 137.0f + off_x, 175.0f, 2.0f, 12.0f, 1.0f,
+        m0_gfx_fill_rrect(g, 137.0f + off_x, 165.0f, 2.0f, 12.0f, 1.0f,
                           with_alpha(th->on_surface_variant, s_t * 0.6f));
-        m0_gfx_fill_circle(g, bal_cx, 181.0f, 6.0f, with_alpha(th->primary, s_t));
+        m0_gfx_fill_circle(g, bal_cx, 171.0f, 7.5f, with_alpha(th->primary, s_t));
         char bbuf[12];
         if (ui->lr_balance == 0) snprintf(bbuf, sizeof(bbuf), "C");
         else if (ui->lr_balance < 0) snprintf(bbuf, sizeof(bbuf), "L%d", -ui->lr_balance);
         else snprintf(bbuf, sizeof(bbuf), "R%d", ui->lr_balance);
-        m0_gfx_draw_utf8(g, 220.0f + off_x, 173.0f, 28.0f, bbuf, 14, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 220.0f + off_x, 163.0f, 28.0f, bbuf, 14, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_RIGHT);
 
-        /* Gapless toggle (34px tall, 14px text) */
-        m0_gfx_fill_rrect(g, 10.0f + off_x, 202.0f, 220.0f, 34.0f, 13.0f,
+        /* Card 4: Gapless toggle (38px tall) */
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 196.0f, 220.0f, 38.0f, 13.0f,
                           with_alpha(th->surface_container, s_t));
-        m0_gfx_draw_utf8(g, 20.0f + off_x, 211.0f, 140.0f, TR("无缝播放", "Gapless"), 14, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 20.0f + off_x, 207.0f, 140.0f, TR("无缝播放", "Gapless"), 14, M0_WEIGHT_SEMIBOLD,
                          with_alpha(th->on_surface, s_t), M0_ALIGN_LEFT);
-        m0_gfx_fill_rrect(g, 178.0f + off_x, 208.0f, 42.0f, 22.0f, 11.0f,
+        m0_gfx_fill_rrect(g, 178.0f + off_x, 204.0f, 42.0f, 22.0f, 11.0f,
                           with_alpha(ui->gapless ? th->primary : th->surface_highest, s_t));
         float knob_x = ui->gapless ? 209.0f : 189.0f;
-        m0_gfx_fill_circle(g, knob_x + off_x, 219.0f, 8.0f,
+        m0_gfx_fill_circle(g, knob_x + off_x, 215.0f, 8.0f,
                            with_alpha(ui->gapless ? th->on_primary : th->on_surface_variant, s_t));
+    } else if (pg == M0_SET_EQ) {
+        /* Dedicated 28x28mm-friendly 5-band EQ editor: big preset stepper + wide band columns + large -/+ & wheel */
+        int p = (ui->eq_preset >= 0 && ui->eq_preset < 6) ? ui->eq_preset : 0;
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 38.0f, 220.0f, 30.0f, 14.0f,
+                          with_alpha(th->surface_container, s_t));
+        m0_gfx_fill_rrect(g, 13.0f + off_x, 41.0f, 52.0f, 24.0f, 11.0f,
+                          with_alpha(th->surface_high, s_t));
+        m0_gfx_draw_utf8(g, 39.0f + off_x, 45.0f, 44.0f, "<", 16, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->on_surface, s_t), M0_ALIGN_CENTER);
+        m0_gfx_draw_utf8(g, 120.0f + off_x, 45.0f, 96.0f, g_eq_preset_names[p], 14, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->primary, s_t), M0_ALIGN_CENTER);
+        m0_gfx_fill_rrect(g, 175.0f + off_x, 41.0f, 52.0f, 24.0f, 11.0f,
+                          with_alpha(th->surface_high, s_t));
+        m0_gfx_draw_utf8(g, 201.0f + off_x, 45.0f, 44.0f, ">", 16, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->on_surface, s_t), M0_ALIGN_CENTER);
+
+        /* 5 wide tap-to-select frequency columns (44x112 px each, track 72 px tall!) */
+        int sel = (ui->eq_sel_band >= 0 && ui->eq_sel_band < 5) ? ui->eq_sel_band : 0;
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 74.0f, 220.0f, 112.0f, 16.0f,
+                          with_alpha(th->surface_container, s_t));
+        for (int b = 0; b < 5; b++) {
+            float col_x = 10.0f + (float)b * 44.0f + off_x;
+            float bx = col_x + 22.0f;
+            bool is_sel = (b == sel);
+            if (is_sel) {
+                m0_gfx_fill_rrect(g, col_x + 3.0f, 77.0f, 38.0f, 106.0f, 12.0f,
+                                  with_alpha(th->primary_container, 0.72f * s_t));
+            }
+            char db_txt[12];
+            if (ui->eq_bands[b] > 0) snprintf(db_txt, sizeof(db_txt), "+%d", ui->eq_bands[b]);
+            else snprintf(db_txt, sizeof(db_txt), "%d", ui->eq_bands[b]);
+            m0_gfx_draw_utf8(g, bx, 79.0f, 38.0f, db_txt, 12,
+                             is_sel ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_REGULAR,
+                             with_alpha(is_sel ? th->on_primary_container : th->on_surface_variant, s_t),
+                             M0_ALIGN_CENTER);
+            float y_top = 96.0f, y_bot = 160.0f, y_mid = 128.0f;
+            m0_gfx_fill_rrect(g, bx - 4.0f, y_top, 8.0f, y_bot - y_top, 4.0f,
+                              with_alpha(is_sel ? th->surface : th->surface_highest, s_t));
+            float norm = (float)ui->eq_bands[b] / 6.0f;
+            float y_val = y_mid - norm * 28.0f;
+            float seg_y0 = (y_val < y_mid) ? y_val : y_mid;
+            float seg_h = fabsf(y_mid - y_val);
+            if (seg_h < 4.0f) { seg_y0 = y_mid - 2.0f; seg_h = 4.0f; }
+            m0_gfx_fill_rrect(g, bx - 4.0f, seg_y0, 8.0f, seg_h, 4.0f,
+                              with_alpha(is_sel ? th->primary : th->on_surface_variant, s_t));
+            m0_gfx_fill_circle(g, bx, y_val, is_sel ? 6.5f : 5.0f,
+                               with_alpha(is_sel ? th->on_primary_container : th->on_surface, s_t));
+            m0_gfx_draw_utf8(g, bx, 166.0f, 40.0f, g_eq_band_labels[b], 12,
+                             is_sel ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
+                             with_alpha(is_sel ? th->on_primary_container : th->on_surface_variant, s_t),
+                             M0_ALIGN_CENTER);
+        }
+
+        /* Large bottom - / readout / + bar (68x38 px touch buttons + wheel adjust) */
+        m0_gfx_fill_rrect(g, 10.0f + off_x, 194.0f, 68.0f, 38.0f, 14.0f,
+                          with_alpha(th->surface_high, s_t));
+        m0_gfx_draw_utf8(g, 44.0f + off_x, 202.0f, 60.0f, "−", 20, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->on_surface, s_t), M0_ALIGN_CENTER);
+        char sel_txt[28];
+        if (ui->eq_bands[sel] > 0) snprintf(sel_txt, sizeof(sel_txt), "%s +%ddB", g_eq_band_labels[sel], ui->eq_bands[sel]);
+        else snprintf(sel_txt, sizeof(sel_txt), "%s %ddB", g_eq_band_labels[sel], ui->eq_bands[sel]);
+        m0_gfx_draw_utf8(g, 120.0f + off_x, 199.0f, 80.0f, sel_txt, 14, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->primary, s_t), M0_ALIGN_CENTER);
+        m0_gfx_draw_utf8(g, 120.0f + off_x, 217.0f, 80.0f, TR("拨轮微调", "Wheel +/-"), 11, M0_WEIGHT_REGULAR,
+                         with_alpha(th->on_surface_variant, s_t), M0_ALIGN_CENTER);
+        m0_gfx_fill_rrect(g, 162.0f + off_x, 194.0f, 68.0f, 38.0f, 14.0f,
+                          with_alpha(th->surface_high, s_t));
+        m0_gfx_draw_utf8(g, 196.0f + off_x, 202.0f, 60.0f, "+", 20, M0_WEIGHT_SEMIBOLD,
+                         with_alpha(th->on_surface, s_t), M0_ALIGN_CENTER);
     } else if (pg == M0_SET_BT) {
-        /* Tx / Rx Segmented Capsule (30px tall, 14px text) */
+        /* 播放 / 解码 Segmented Capsule (30px tall, 14px text) */
         m0_gfx_fill_rrect(g, 10.0f + off_x, 38.0f, 220.0f, 30.0f, 14.0f,
                           with_alpha(th->surface_container, s_t));
         float tx_x = (ui->bt_mode == M0_BT_TX) ? 13.0f : 121.0f;
         m0_gfx_fill_rrect(g, tx_x + off_x, 41.0f, 106.0f, 24.0f, 11.0f,
                           with_alpha(th->primary_container, s_t));
-        m0_gfx_draw_utf8(g, 66.0f + off_x, 45.0f, 100.0f, TR("发射 Tx", "Tx Mode"), 14,
+        m0_gfx_draw_utf8(g, 66.0f + off_x, 45.0f, 100.0f, TR("播放", "Play"), 14,
                          ui->bt_mode == M0_BT_TX ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
                          with_alpha(ui->bt_mode == M0_BT_TX ? th->on_primary_container : th->on_surface_variant, s_t),
                          M0_ALIGN_CENTER);
-        m0_gfx_draw_utf8(g, 174.0f + off_x, 45.0f, 100.0f, TR("接收 Rx", "Rx Mode"), 14,
+        m0_gfx_draw_utf8(g, 174.0f + off_x, 45.0f, 100.0f, TR("解码", "DAC"), 14,
                          ui->bt_mode == M0_BT_RX ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
                          with_alpha(ui->bt_mode == M0_BT_RX ? th->on_primary_container : th->on_surface_variant, s_t),
                          M0_ALIGN_CENTER);
 
-        /* Codec selector pills (28px tall, 13px text) */
+        /* Codec selector pills (26px tall, 13px text) */
         for (int c = 0; c < 4; c++) {
             float cx = 10.0f + (float)c * 56.0f + off_x;
             bool disabled = (ui->bt_mode == M0_BT_RX && c == M0_BT_CODEC_APTX);
             bool act = (!disabled && ui->bt_codec == (m0_bt_codec)c);
             uint32_t bg = act ? th->primary_container : th->surface_container;
-            uint32_t fg = disabled ? th->outline_variant : (act ? th->on_primary_container : th->on_surface_variant);
-            m0_gfx_fill_rrect(g, cx, 74.0f, 52.0f, 28.0f, 12.0f, with_alpha(bg, s_t));
-            m0_gfx_draw_utf8(g, cx + 26.0f, 80.5f, 48.0f, g_bt_codec_names[c], 13,
+            uint32_t fg = disabled ? ui_blend_rgb(th->outline_variant, th->on_surface_variant, 0.45f)
+                                   : (act ? th->on_primary_container : th->on_surface_variant);
+            m0_gfx_fill_rrect(g, cx, 72.0f, 52.0f, 26.0f, 12.0f, with_alpha(bg, s_t));
+            m0_gfx_draw_utf8(g, cx + 26.0f, 77.5f, 48.0f, g_bt_codec_names[c], 13,
                              act ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM, with_alpha(fg, s_t), M0_ALIGN_CENTER);
         }
 
@@ -7073,25 +7797,37 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
         int bt_cnt = ui->bt_dev_count;
 #endif
         if (bt_cnt <= 0) {
-            m0_gfx_fill_rrect(g, 10.0f + off_x, 114.0f, 220.0f, 110.0f, 14.0f,
+            m0_gfx_fill_rrect(g, 10.0f + off_x, 110.0f, 220.0f, 114.0f, 16.0f,
                               with_alpha(th->surface_container, s_t));
-            m0_icon_bluetooth(g, 120.0f + off_x, 144.0f, 16.0f,
-                              with_alpha(th->on_surface_variant, s_t * 0.72f));
-            m0_gfx_draw_utf8(g, 120.0f + off_x, 166.0f, 200.0f,
+            m0_gfx_draw_utf8(g, 120.0f + off_x, 146.0f, 200.0f,
                              TR("暂无已配对蓝牙设备", "No paired BT devices"), 14, M0_WEIGHT_MEDIUM,
                              with_alpha(th->on_surface, s_t), M0_ALIGN_CENTER);
-            m0_gfx_draw_utf8(g, 120.0f + off_x, 190.0f, 200.0f,
+            m0_gfx_draw_utf8(g, 120.0f + off_x, 172.0f, 200.0f,
                              TR("点右上角「扫描」搜索", "Tap Scan to search"), 12, M0_WEIGHT_REGULAR,
                              with_alpha(th->on_surface_variant, s_t), M0_ALIGN_CENTER);
         } else {
-            const int visible = 3;
-            int max_scroll = (bt_cnt > visible) ? bt_cnt - visible : 0;
+            /* Perspective wheel device list (big center, small top/bottom, NO BT icons) */
+            const float bt_cy = 158.0f;
+            const float bt_lens_h = 46.0f;
             if (ui->bt_list_scroll < 0) ui->bt_list_scroll = 0;
-            if (ui->bt_list_scroll > max_scroll) ui->bt_list_scroll = max_scroll;
-            for (int row = 0; row < visible; row++) {
-                int d = ui->bt_list_scroll + row;
-                if (d >= bt_cnt) break;
-                float ry = 110.0f + (float)row * 42.0f;
+            if (ui->bt_list_scroll >= bt_cnt) ui->bt_list_scroll = bt_cnt - 1;
+            float scroll_idx = ui->bt_wheel_spring.value;
+            uint32_t lens_bg = wheel_lens_bg_color(th);
+            m0_gfx_fill_radial_glow(g, 118.0f + off_x, bt_cy, 102.0f, th->ambient_glow, 0.13f * s_t);
+            m0_gfx_fill_rrect(g, 10.0f + off_x, bt_cy - bt_lens_h * 0.5f, 216.0f, bt_lens_h,
+                              15.0f, with_alpha(lens_bg, s_t));
+
+            m0_gfx_set_clip(g, 0, 102, M0_W, M0_H - 2);
+            for (int d = 0; d < bt_cnt; d++) {
+                float delta = (float)d - scroll_idx;
+                float ad = fabsf(delta);
+                if (ad >= 2.25f) continue;
+                float cy = bt_cy + bt_wheel_row_dy(delta);
+                float edge_top = smoothstepf(102.0f, 114.0f, cy);
+                float edge_bot = smoothstepf((float)M0_H - 2.0f, (float)M0_H - 16.0f, cy);
+                float row_a = wheel_row_alpha(ad) * edge_top * edge_bot * s_t;
+                if (row_a <= 0.015f) continue;
+
                 bool conn = (ui->bt_enabled && ui->bt_paired_idx == d &&
                              (ui->bt_connected || !ui->bt_real_active));
                 bool linking = (ui->bt_enabled && ui->bt_connecting && ui->bt_paired_idx == d);
@@ -7101,24 +7837,40 @@ static void render_settings_hub(m0_ui *ui, float s_raw) {
 #else
                                                        : "";
 #endif
-                m0_gfx_fill_rrect(g, 10.0f + off_x, ry, 220.0f, 38.0f, 13.0f,
-                                  with_alpha(conn ? th->primary_container
-                                                  : (linking ? th->surface_high : th->surface_container), s_t));
-                m0_icon_bluetooth(g, 24.0f + off_x, ry + 19.0f, 12.5f,
-                                  with_alpha(conn ? th->primary : th->on_surface_variant, s_t));
-                m0_gfx_draw_utf8(g, 38.0f + off_x, ry + 11.0f, 128.0f, dname, 14, M0_WEIGHT_MEDIUM,
-                                 with_alpha(conn ? th->on_primary_container : th->on_surface, s_t), M0_ALIGN_LEFT);
-                const char *st_txt = conn ? TR("已连", "On") : (linking ? TR("连接中", "Linking") : TR("连接", "Link"));
-                m0_gfx_draw_utf8(g, 220.0f + off_x, ry + 12.0f, 58.0f, st_txt, 12,
-                                 M0_WEIGHT_SEMIBOLD, with_alpha(conn ? th->primary : th->on_surface_variant, s_t), M0_ALIGN_RIGHT);
+                int font_px = wheel_row_font_px(ad);
+                bool in_lens = (font_px >= 20);
+                m0_font_weight w = in_lens ? M0_WEIGHT_SEMIBOLD : ((font_px >= 18) ? M0_WEIGHT_MEDIUM : M0_WEIGHT_REGULAR);
+                float indent = clampf(ad, 0.0f, 2.0f) * 8.0f;
+                float tx = 20.0f + indent + off_x;
+                if (in_lens) {
+                    int name_px = 16;
+                    m0_gfx_draw_utf8(g, tx, cy - 10.0f, 160.0f, dname, name_px, w,
+                                     with_alpha(th->on_primary_container, row_a), M0_ALIGN_LEFT);
+                    const char *st_txt = conn ? TR("已连", "On") : (linking ? TR("连接中", "Linking") : TR("连接", "Link"));
+                    m0_gfx_draw_utf8(g, 218.0f + off_x, cy - 7.5f, 44.0f, st_txt, 12, M0_WEIGHT_SEMIBOLD,
+                                     with_alpha(conn ? th->primary : th->on_primary_container, row_a * (conn ? 1.0f : 0.78f)),
+                                     M0_ALIGN_RIGHT);
+                } else {
+                    int small_px = (font_px >= 18) ? 15 : 12;
+                    uint32_t col = (font_px >= 18)
+                                       ? m0_color_lerp_oklab(th->surface, th->on_surface, 0.88f)
+                                       : th->on_surface_variant;
+                    m0_gfx_draw_utf8(g, tx, cy - (float)small_px * 0.58f, 192.0f - indent, dname, small_px, w,
+                                     with_alpha(col, row_a), M0_ALIGN_LEFT);
+                }
             }
-            if (max_scroll > 0) {
-                const float track_y = 110.0f, track_h = 120.0f;
-                float bar_h = track_h * (float)visible / (float)bt_cnt;
-                if (bar_h < 14.0f) bar_h = 14.0f;
-                float bar_y = track_y + (track_h - bar_h) * (float)ui->bt_list_scroll / (float)max_scroll;
-                m0_gfx_fill_rrect(g, 232.0f + off_x, bar_y, 3.0f, bar_h, 1.5f,
-                                  with_alpha(th->on_surface_variant, 0.55f * s_t));
+            m0_gfx_reset_clip(g);
+            m0_gfx_fill_vfade(g, off_x, 102.0f, M0_W, 10.0f, th->surface, 0.45f * s_t, 0.0f);
+            m0_gfx_fill_vfade(g, off_x, M0_H - 12.0f, M0_W, 12.0f, th->surface, 0.0f, 0.48f * s_t);
+            if (bt_cnt > 1) {
+                float step_y = (bt_cnt > 8) ? 6.0f : 8.5f;
+                for (int i = 0; i < bt_cnt; i++) {
+                    float dy = bt_cy + ((float)i - (float)(bt_cnt - 1) * 0.5f) * step_y;
+                    if (dy < 108.0f || dy > 232.0f) continue;
+                    bool act = (i == ui->bt_list_scroll);
+                    m0_gfx_fill_circle(g, 233.0f + off_x, dy, act ? 2.4f : 1.4f,
+                                       with_alpha(act ? th->primary : th->outline_variant, s_t * (act ? 1.0f : 0.65f)));
+                }
             }
         }
     } else if (pg == M0_SET_USB) {
@@ -7268,16 +8020,16 @@ static void render_reader(m0_ui *ui) {
     if (ui->reader_mode == M0_RDR_CLOSED) return;
     m0_gfx *g = &ui->gfx;
     const m0_theme *th = &ui->theme_cur;
-    uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.34f);
+    uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.48f);
     int bc = reader_total_books(ui);
 
     if (bc <= 0) {
         m0_gfx_clear(g, th->surface);
-        m0_gfx_fill_rrect(g, 8.0f, 6.0f, 30.0f, 30.0f, 15.0f, th->surface_high);
-        m0_icon_back_arrow(g, 23.0f, 21.0f, 12.0f, th->on_surface);
-        m0_gfx_draw_utf8(g, 46.0f, 10.0f, 146.0f, TR("口袋阅读器", "TXT Reader"), 18, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_fill_rrect(g, 8.0f, 5.0f, 30.0f, 30.0f, 15.0f, th->surface_high);
+        m0_icon_back_arrow(g, 23.0f, 20.0f, 12.0f, th->on_surface);
+        m0_gfx_draw_utf8(g, 46.0f, 9.0f, 146.0f, TR("口袋阅读器", "TXT Reader"), 18, M0_WEIGHT_SEMIBOLD,
                          th->on_surface, M0_ALIGN_LEFT);
-        m0_icon_battery_ring(g, 220.0f, 21.0f, 5.8f, 2.0f, ui->battery_pct, ui->charging,
+        m0_icon_battery_ring(g, M0_BAT_RING_CX, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
                              th->on_surface, bat_track, 0xFFFF6B57u, 0xFF7EE787u);
         m0_gfx_draw_utf8(g, 120.0f, 106.0f, 212.0f, TR("暂无电子书", "No Books"), 20, M0_WEIGHT_SEMIBOLD,
                          th->on_surface, M0_ALIGN_CENTER);
@@ -7288,63 +8040,97 @@ static void render_reader(m0_ui *ui) {
 
     if (ui->reader_mode == M0_RDR_SHELF) {
         m0_gfx_clear(g, th->surface);
-        m0_gfx_fill_rrect(g, 10.0f, 6.0f, 24.0f, 24.0f, 12.0f, th->surface_high);
-        m0_icon_back_arrow(g, 22.0f, 18.0f, 10.5f, th->on_surface);
-        m0_gfx_draw_utf8(g, 40.0f, 10.5f, 120.0f, TR("口袋阅读器", "TXT Reader"), 13, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_fill_rrect(g, 8.0f, 5.0f, 30.0f, 30.0f, 15.0f, th->surface_high);
+        m0_icon_back_arrow(g, 23.0f, 20.0f, 12.0f, th->on_surface);
+        m0_gfx_draw_utf8(g, 46.0f, 9.0f, 146.0f, TR("口袋阅读器", "TXT Reader"), 18, M0_WEIGHT_SEMIBOLD,
                          th->on_surface, M0_ALIGN_LEFT);
-        if (bc > 2) {
-            char spg[16];
-            int pcur = ui->reader_shelf_cursor / 2 + 1;
-            int ptot = (bc + 1) / 2;
-            snprintf(spg, sizeof(spg), "%d/%d", pcur, ptot);
-            m0_gfx_draw_utf8(g, 204.0f, 10.5f, 44.0f, spg, 12, M0_WEIGHT_MEDIUM,
-                             th->on_surface_variant, M0_ALIGN_RIGHT);
-        }
-        m0_icon_battery_ring(g, 220.0f, 18.0f, 5.4f, 1.9f, ui->battery_pct, ui->charging,
+        m0_icon_battery_ring(g, M0_BAT_RING_CX, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
                              th->on_surface, bat_track, 0xFFFF6B57u, 0xFF7EE787u);
 
-        int win_start = (ui->reader_shelf_cursor / 2) * 2;
-        for (int slot = 0; slot < 2 && win_start + slot < bc; slot++) {
-            int i = win_start + slot;
-            float cy = 44.0f + (float)slot * 76.0f;
-            bool sel = (i == ui->reader_shelf_cursor);
-            uint32_t bg = sel ? th->primary_container : th->surface_container;
-            uint32_t fg = sel ? th->on_primary_container : th->on_surface;
-            uint32_t sub = sel ? m0_color_lerp_oklab(th->primary_container, th->on_primary_container, 0.78f)
-                               : th->on_surface_variant;
+        /* Perspective wheel book picker (big center, small top/bottom, wheel & drag selectable) */
+        const float shelf_cy = 120.0f;
+        const float lens_h = 62.0f;
+        if (ui->reader_shelf_cursor < 0) ui->reader_shelf_cursor = 0;
+        if (ui->reader_shelf_cursor >= bc) ui->reader_shelf_cursor = bc - 1;
+        float scroll_idx = ui->reader_shelf_spring.value;
+        uint32_t lens_bg = wheel_lens_bg_color(th);
+
+        m0_gfx_fill_radial_glow(g, 118.0f, shelf_cy, 106.0f, th->ambient_glow, 0.14f);
+        m0_gfx_fill_rrect(g, 10.0f, shelf_cy - lens_h * 0.5f, 216.0f, lens_h, 16.0f, lens_bg);
+
+        m0_gfx_set_clip(g, 0, 38, M0_W, 200);
+        for (int i = 0; i < bc; i++) {
+            float delta = (float)i - scroll_idx;
+            float d = fabsf(delta);
+            if (d >= 2.25f) continue;
+            float cy = shelf_cy + shelf_wheel_row_dy(delta);
+            float edge_top = smoothstepf(38.0f, 52.0f, cy);
+            float edge_bot = smoothstepf(200.0f, 186.0f, cy);
+            float row_a = wheel_row_alpha(d) * edge_top * edge_bot;
+            if (row_a <= 0.015f) continue;
+
             int tot = (ui->reader_book_total[i] > 0) ? ui->reader_book_total[i] : 0;
             int cur = ui->reader_book_page[i];
             if (tot > 0 && cur >= tot) cur = tot - 1;
             float prog = (tot > 1) ? ((float)(cur + 1) / (float)tot) : (tot == 1 ? 1.0f : 0.0f);
             int pct = (int)(prog * 100.0f + 0.5f);
 
-            m0_gfx_fill_rrect(g, 12.0f, cy, 216.0f, 66.0f, 16.0f, bg);
-            m0_gfx_draw_utf8(g, 24.0f, cy + 10.0f, 152.0f, reader_book_title(ui, i), 14, M0_WEIGHT_SEMIBOLD,
-                             fg, M0_ALIGN_LEFT);
-            m0_gfx_draw_utf8(g, 216.0f, cy + 11.0f, 64.0f, reader_book_tag(ui, i), 12, M0_WEIGHT_MEDIUM,
-                             sub, M0_ALIGN_RIGHT);
-            char pbuf[32];
-            if (tot > 0) snprintf(pbuf, sizeof(pbuf), TR("第 %d / %d 页 · %d%%", "p.%d/%d · %d%%"), cur + 1, tot, pct);
-            else snprintf(pbuf, sizeof(pbuf), TR("点击打开阅读", "Tap to read"));
-            m0_gfx_draw_utf8(g, 24.0f, cy + 30.5f, 178.0f, pbuf, 12, M0_WEIGHT_REGULAR,
-                             sub, M0_ALIGN_LEFT);
-            m0_gfx_fill_rrect(g, 24.0f, cy + 51.0f, 192.0f, 4.5f, 2.25f,
-                              with_alpha(th->surface, sel ? 0.42f : 0.65f));
-            float fw = 192.0f * clampf(prog, 0.05f, 1.0f);
-            m0_gfx_fill_rrect(g, 24.0f, cy + 51.0f, fw, 4.5f, 2.25f,
-                              sel ? th->primary : th->on_surface_variant);
+            int font_px = wheel_row_font_px(d);
+            bool in_lens = (font_px >= 20);
+            float indent = clampf(d, 0.0f, 2.0f) * 8.0f;
+            float tx = 22.0f + indent;
+            if (in_lens) {
+                uint32_t fg = th->on_primary_container;
+                uint32_t sub = m0_color_lerp_oklab(lens_bg, fg, 0.78f);
+                m0_gfx_draw_utf8(g, tx, cy - 23.0f, 146.0f, reader_book_title(ui, i), 18, M0_WEIGHT_SEMIBOLD,
+                                 with_alpha(fg, row_a), M0_ALIGN_LEFT);
+                m0_gfx_draw_utf8(g, 216.0f, cy - 21.0f, 64.0f, reader_book_tag(ui, i), 12, M0_WEIGHT_MEDIUM,
+                                 with_alpha(sub, row_a), M0_ALIGN_RIGHT);
+                char pbuf[32];
+                if (tot > 0) snprintf(pbuf, sizeof(pbuf), TR("第 %d / %d 页 · %d%%", "p.%d/%d · %d%%"), cur + 1, tot, pct);
+                else snprintf(pbuf, sizeof(pbuf), TR("点击打开阅读", "Tap to read"));
+                float sub_a = smoothstepf(0.45f, 0.12f, d) * row_a;
+                if (sub_a > 0.02f) {
+                    m0_gfx_draw_utf8(g, tx, cy + 1.0f, 180.0f, pbuf, 12, M0_WEIGHT_REGULAR,
+                                     with_alpha(sub, sub_a), M0_ALIGN_LEFT);
+                    m0_gfx_fill_rrect(g, tx, cy + 19.0f, 192.0f - indent * 2.0f, 4.0f, 2.0f,
+                                      with_alpha(th->surface, 0.42f * sub_a));
+                    float fw = (192.0f - indent * 2.0f) * clampf(prog, 0.05f, 1.0f);
+                    m0_gfx_fill_rrect(g, tx, cy + 19.0f, fw, 4.0f, 2.0f,
+                                      with_alpha(th->primary, sub_a));
+                }
+            } else {
+                int small_px = (font_px >= 18) ? 16 : 13;
+                uint32_t col = (font_px >= 18)
+                                   ? m0_color_lerp_oklab(th->surface, th->on_surface, 0.88f)
+                                   : th->on_surface_variant;
+                m0_gfx_draw_utf8(g, tx, cy - (float)small_px * 0.58f, 192.0f - indent, reader_book_title(ui, i),
+                                 small_px, (font_px >= 18) ? M0_WEIGHT_MEDIUM : M0_WEIGHT_REGULAR,
+                                 with_alpha(col, row_a), M0_ALIGN_LEFT);
+            }
+        }
+        m0_gfx_reset_clip(g);
+        m0_gfx_fill_vfade(g, 0.0f, 38.0f, M0_W, 10.0f, th->surface, 0.45f, 0.0f);
+        m0_gfx_fill_vfade(g, 0.0f, 188.0f, M0_W, 12.0f, th->surface, 0.0f, 0.48f);
+        if (bc > 1) {
+            float step_y = (bc > 8) ? 6.5f : 9.0f;
+            for (int i = 0; i < bc; i++) {
+                float dy = shelf_cy + ((float)i - (float)(bc - 1) * 0.5f) * step_y;
+                if (dy < 46.0f || dy > 192.0f) continue;
+                bool act = (i == ui->reader_shelf_cursor);
+                m0_gfx_fill_circle(g, 233.0f, dy, act ? 2.4f : 1.4f,
+                                   with_alpha(act ? th->primary : th->outline_variant, act ? 1.0f : 0.65f));
+            }
         }
 
         /* Subtle background playback indicator pill */
-        m0_gfx_fill_rrect(g, 12.0f, 200.0f, 216.0f, 28.0f, 12.0f, th->surface_low);
-        m0_icon_eq_bars(g, 22.0f, 208.0f, ui->eq_phase, ui->playing,
+        m0_gfx_fill_rrect(g, 10.0f, 204.0f, 220.0f, 28.0f, 12.0f, th->surface_low);
+        m0_icon_eq_bars(g, 22.0f, 212.0f, ui->eq_phase, ui->playing,
                         ui->playing ? th->primary : th->on_surface_variant);
         char np_line[64];
         snprintf(np_line, sizeof(np_line), "%s · %s", ui->playing ? TR("后台播放", "BG Audio") : TR("已暂停", "Paused"), m0_ui_track_title(ui, ui->active_track));
-        m0_gfx_draw_utf8(g, 38.0f, 207.0f, 124.0f, np_line, 12, M0_WEIGHT_MEDIUM,
+        m0_gfx_draw_utf8(g, 38.0f, 211.0f, 182.0f, np_line, 12, M0_WEIGHT_MEDIUM,
                          th->on_surface_variant, M0_ALIGN_LEFT);
-        m0_gfx_draw_utf8(g, 216.0f, 207.0f, 60.0f, TR("B 退出", "B Exit"), 12, M0_WEIGHT_REGULAR,
-                         th->outline_variant, M0_ALIGN_RIGHT);
         return;
     }
 
@@ -7373,7 +8159,7 @@ static void render_reader(m0_ui *ui) {
         m0_gfx_draw_utf8(g, 40.0f, 10.5f, 118.0f, reader_book_title(ui, b), 12, M0_WEIGHT_MEDIUM,
                          txt_col, M0_ALIGN_LEFT);
         m0_gfx_draw_utf8(g, 204.0f, 10.5f, 52.0f, ccnt, 12, M0_WEIGHT_MEDIUM, acc_col, M0_ALIGN_RIGHT);
-        m0_icon_battery_ring(g, 220.0f, 18.0f, 5.2f, 1.8f, ui->battery_pct, ui->charging,
+        m0_icon_battery_ring(g, M0_BAT_RING_CX, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
                              txt_col, with_alpha(mut_col, 0.34f), 0xFFFF6B57u, 0xFF7EE787u);
 
         /* Compact 章节 | 书签 toggle pill */
@@ -7501,9 +8287,9 @@ static void render_reader(m0_ui *ui) {
     m0_gfx_draw_utf8(g, 122.0f, 4.5f, 130.0f, hdr_ch, 12, M0_WEIGHT_MEDIUM,
                      mut_col, M0_ALIGN_CENTER);
     if (ui->playing) {
-        m0_gfx_fill_circle(g, 204.0f, 11.5f, 2.3f, accent_col);
+        m0_gfx_fill_circle(g, 204.0f, M0_BAT_RING_CY, 2.3f, accent_col);
     }
-    m0_icon_battery_ring(g, 220.0f, 11.5f, 4.8f, 1.7f, ui->battery_pct, ui->charging,
+    m0_icon_battery_ring(g, M0_BAT_RING_CX, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
                          mut_col, with_alpha(mut_col, 0.30f), 0xFFFF6B57u, 0xFF7EE787u);
 
     /* Paginated UTF-8 text body (chapter headings highlighted) */
@@ -7536,60 +8322,202 @@ static void render_reader(m0_ui *ui) {
     snprintf(fbuf, sizeof(fbuf), "%d/%d · %d%%", pg + 1, tot, (int)(prog * 100.0f + 0.5f));
     m0_gfx_draw_utf8(g, 228.0f, 214.0f, 88.0f, fbuf, 12, M0_WEIGHT_MEDIUM, mut_col, M0_ALIGN_RIGHT);
 
-    /* Center-tap reading toolbar overlay (4 compact rows: font, theme, volume, actions) */
+    /* Center-tap reading toolbar overlay (2 clean rows: wheel-volume hint + 3 actions; font=L, bg=warm gray fixed) */
     if (ui->reader_mode == M0_RDR_MENU) {
         bool has_bm = (reader_find_bookmark_on_page(ui, pg) >= 0);
-        m0_gfx_fill_rrect(g, 0.0f, 0.0f, M0_W, M0_H, 0.0f, with_alpha(0xFF000000u, 0.42f));
-        m0_gfx_draw_shadow_rrect(g, 10.0f, 114.0f, 220.0f, 120.0f, 18.0f, 14.0f, 6.0f, 0.58f);
-        m0_gfx_fill_rrect(g, 10.0f, 114.0f, 220.0f, 120.0f, 18.0f, with_alpha(th->surface_highest, 0.98f));
+        m0_gfx_fill_rrect(g, 0.0f, 0.0f, M0_W, M0_H, 0.0f, with_alpha(0xFF000000u, 0.50f));
+        m0_gfx_draw_shadow_rrect(g, 10.0f, 152.0f, 220.0f, 80.0f, 18.0f, 14.0f, 6.0f, 0.58f);
+        m0_gfx_fill_rrect(g, 10.0f, 152.0f, 220.0f, 80.0f, 18.0f, th->surface_highest);
 
-        static const char *flbl[3] = {TR("小", "S"), TR("中", "M"), TR("大", "L")};
-        m0_gfx_draw_utf8(g, 20.0f, 126.0f, 36.0f, TR("字号", "Size"), 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
-        for (int i = 0; i < 3; i++) {
-            float bx = 58.0f + (float)i * 54.0f;
-            bool act = (ui->reader_font_size == i);
-            m0_gfx_fill_rrect(g, bx, 121.0f, 50.0f, 23.0f, 10.0f,
-                              act ? th->primary_container : th->surface_high);
-            m0_gfx_draw_utf8(g, bx + 25.0f, 125.5f, 46.0f, flbl[i], 12,
-                             act ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
-                             act ? th->on_primary_container : th->on_surface_variant, M0_ALIGN_CENTER);
-        }
+        /* Row 1: Volume wheel instruction (no +/- buttons) */
+        m0_gfx_draw_utf8(g, 20.0f, 168.0f, 36.0f, TR("音量", "Vol"), 12, M0_WEIGHT_MEDIUM,
+                         th->on_surface_variant, M0_ALIGN_LEFT);
+        m0_gfx_draw_utf8(g, 218.0f, 167.5f, 158.0f, TR("拨动滚轮进行调节。", "Turn wheel to adjust."), 13,
+                         M0_WEIGHT_SEMIBOLD, th->primary, M0_ALIGN_RIGHT);
 
-        static const char *tlbl[3] = {TR("纯黑", "OLED"), TR("暖灰", "Warm"), TR("封面", "Art")};
-        m0_gfx_draw_utf8(g, 20.0f, 154.0f, 36.0f, TR("底色", "Bg"), 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
-        for (int i = 0; i < 3; i++) {
-            float bx = 58.0f + (float)i * 54.0f;
-            bool act = (ui->reader_theme == i);
-            m0_gfx_fill_rrect(g, bx, 149.0f, 50.0f, 23.0f, 10.0f,
-                              act ? th->primary_container : th->surface_high);
-            m0_gfx_draw_utf8(g, bx + 25.0f, 153.5f, 46.0f, tlbl[i], 12,
-                             act ? M0_WEIGHT_SEMIBOLD : M0_WEIGHT_MEDIUM,
-                             act ? th->on_primary_container : th->on_surface_variant, M0_ALIGN_CENTER);
-        }
-
-        /* Row 3: inline volume adjuster without leaving the book */
-        char vbuf[16];
-        snprintf(vbuf, sizeof(vbuf), "%d%%", ui->volume);
-        m0_gfx_draw_utf8(g, 20.0f, 182.0f, 36.0f, TR("音量", "Vol"), 12, M0_WEIGHT_MEDIUM, th->on_surface_variant, M0_ALIGN_LEFT);
-        m0_gfx_fill_rrect(g, 58.0f, 177.0f, 46.0f, 23.0f, 10.0f, th->surface_high);
-        m0_gfx_draw_utf8(g, 81.0f, 182.0f, 42.0f, "−", 12, M0_WEIGHT_SEMIBOLD, th->on_surface, M0_ALIGN_CENTER);
-        m0_gfx_draw_utf8(g, 139.0f, 182.0f, 64.0f, vbuf, 12, M0_WEIGHT_SEMIBOLD, th->primary, M0_ALIGN_CENTER);
-        m0_gfx_fill_rrect(g, 174.0f, 177.0f, 46.0f, 23.0f, 10.0f, th->surface_high);
-        m0_gfx_draw_utf8(g, 197.0f, 182.0f, 42.0f, "+", 12, M0_WEIGHT_SEMIBOLD, th->on_surface, M0_ALIGN_CENTER);
-
-        /* Row 4: 3 compact non-overlapping pills */
-        m0_gfx_fill_rrect(g, 16.0f, 206.0f, 60.0f, 22.0f, 10.0f, th->surface_low);
-        m0_gfx_draw_utf8(g, 46.0f, 210.5f, 56.0f, TR("书架", "Shelf"), 12, M0_WEIGHT_MEDIUM,
+        /* Row 2: 3 spacious non-overlapping pills */
+        m0_gfx_fill_rrect(g, 16.0f, 196.0f, 62.0f, 28.0f, 12.0f, th->surface_low);
+        m0_gfx_draw_utf8(g, 47.0f, 203.0f, 58.0f, TR("书架", "Shelf"), 12, M0_WEIGHT_MEDIUM,
                          th->on_surface_variant, M0_ALIGN_CENTER);
 
-        m0_gfx_fill_rrect(g, 82.0f, 206.0f, 66.0f, 22.0f, 10.0f,
+        m0_gfx_fill_rrect(g, 84.0f, 196.0f, 68.0f, 28.0f, 12.0f,
                           has_bm ? th->primary : th->surface_high);
-        m0_gfx_draw_utf8(g, 115.0f, 210.5f, 62.0f, has_bm ? TR("已书签", "Marked") : TR("+ 书签", "+ Mark"), 12, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_draw_utf8(g, 118.0f, 203.0f, 64.0f, has_bm ? TR("已书签", "Marked") : TR("+ 书签", "+ Mark"), 12, M0_WEIGHT_SEMIBOLD,
                          has_bm ? th->on_primary : th->on_surface, M0_ALIGN_CENTER);
 
-        m0_gfx_fill_rrect(g, 154.0f, 206.0f, 70.0f, 22.0f, 10.0f, th->primary_container);
-        m0_gfx_draw_utf8(g, 189.0f, 210.5f, 66.0f, TR("目录", "Folder"), 12, M0_WEIGHT_SEMIBOLD,
+        m0_gfx_fill_rrect(g, 158.0f, 196.0f, 66.0f, 28.0f, 12.0f, th->primary_container);
+        m0_gfx_draw_utf8(g, 191.0f, 203.0f, 62.0f, TR("目录", "Folder"), 12, M0_WEIGHT_SEMIBOLD,
                          th->on_primary_container, M0_ALIGN_CENTER);
+    }
+}
+
+static void render_apps_menu(m0_ui *ui) {
+    if (ui->app_mode != M0_APP_MENU) return;
+    m0_gfx *g = &ui->gfx;
+    const m0_theme *th = &ui->theme_cur;
+    uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.48f);
+
+    m0_gfx_clear(g, th->surface);
+    m0_gfx_fill_rrect(g, 8.0f, 5.0f, 30.0f, 30.0f, 15.0f, th->surface_high);
+    m0_icon_back_arrow(g, 23.0f, 20.0f, 12.0f, th->on_surface);
+    m0_gfx_draw_utf8(g, 46.0f, 9.0f, 146.0f, TR("软件", "Apps"), 18, M0_WEIGHT_SEMIBOLD,
+                     th->on_surface, M0_ALIGN_LEFT);
+    m0_icon_battery_ring(g, M0_BAT_RING_CX, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
+                         th->on_surface, bat_track, 0xFFFF6B57u, 0xFF7EE787u);
+
+    char brick_sub[40];
+    if (ui->brick_best > 0) snprintf(brick_sub, sizeof(brick_sub), TR("最高 %d 分 · 滚轮操控", "Best %d · Wheel"), ui->brick_best);
+    else snprintf(brick_sub, sizeof(brick_sub), TR("致敬 iPod · 滚轮操控", "iPod Classic · Wheel"));
+    const char *app_t[2] = {TR("打砖块", "Brick"), TR("阅读器", "Reader")};
+    const char *app_s[2] = {brick_sub, TR("口袋 TXT · 章节书签", "Pocket TXT Reader")};
+
+    const float apps_cy = 122.0f;
+    const float lens_h = 62.0f;
+    float scroll_idx = ui->apps_wheel_spring.value;
+    uint32_t lens_bg = wheel_lens_bg_color(th);
+
+    m0_gfx_fill_radial_glow(g, 118.0f, apps_cy, 106.0f, th->ambient_glow, 0.14f);
+    m0_gfx_fill_rrect(g, 10.0f, apps_cy - lens_h * 0.5f, 216.0f, lens_h, 16.0f, lens_bg);
+
+    m0_gfx_set_clip(g, 0, 38, M0_W, 200);
+    for (int i = 0; i < 2; i++) {
+        float delta = (float)i - scroll_idx;
+        float d = fabsf(delta);
+        if (d >= 2.25f) continue;
+        float cy = apps_cy + shelf_wheel_row_dy(delta);
+        float edge_top = smoothstepf(38.0f, 52.0f, cy);
+        float edge_bot = smoothstepf(200.0f, 186.0f, cy);
+        float row_a = wheel_row_alpha(d) * edge_top * edge_bot;
+        if (row_a <= 0.015f) continue;
+
+        int font_px = wheel_row_font_px(d);
+        bool in_lens = (font_px >= 20);
+        float indent = clampf(d, 0.0f, 2.0f) * 8.0f;
+        float tx = 22.0f + indent;
+        if (in_lens) {
+            uint32_t fg = th->on_primary_container;
+            uint32_t sub = m0_color_lerp_oklab(lens_bg, fg, 0.78f);
+            float title_y = lerpf(cy - 12.0f, cy - 22.0f, smoothstepf(0.45f, 0.12f, d));
+            m0_gfx_draw_utf8(g, tx, title_y, 174.0f, app_t[i], 20, M0_WEIGHT_SEMIBOLD,
+                             with_alpha(fg, row_a), M0_ALIGN_LEFT);
+            float sub_a = smoothstepf(0.45f, 0.12f, d) * row_a;
+            if (sub_a > 0.02f) {
+                m0_gfx_draw_utf8(g, tx, cy + 5.0f, 180.0f, app_s[i], 13, M0_WEIGHT_REGULAR,
+                                 with_alpha(sub, sub_a), M0_ALIGN_LEFT);
+            }
+            m0_icon_chevron_right(g, 210.0f, cy, 10.0f, with_alpha(fg, row_a * 0.88f));
+        } else {
+            int small_px = (font_px >= 18) ? 16 : 13;
+            uint32_t col = (font_px >= 18)
+                               ? m0_color_lerp_oklab(th->surface, th->on_surface, 0.88f)
+                               : th->on_surface_variant;
+            m0_gfx_draw_utf8(g, tx, cy - (float)small_px * 0.58f, 188.0f - indent, app_t[i],
+                             small_px, (font_px >= 18) ? M0_WEIGHT_MEDIUM : M0_WEIGHT_REGULAR,
+                             with_alpha(col, row_a), M0_ALIGN_LEFT);
+        }
+    }
+    m0_gfx_reset_clip(g);
+    for (int i = 0; i < 2; i++) {
+        float dy = apps_cy + ((float)i - 0.5f) * 10.0f;
+        bool act = (i == ui->apps_cursor);
+        m0_gfx_fill_circle(g, 233.0f, dy, act ? 2.4f : 1.4f,
+                           with_alpha(act ? th->primary : th->outline_variant, act ? 1.0f : 0.65f));
+    }
+
+    /* Subtle background playback indicator pill */
+    m0_gfx_fill_rrect(g, 10.0f, 204.0f, 220.0f, 28.0f, 12.0f, th->surface_low);
+    m0_icon_eq_bars(g, 22.0f, 212.0f, ui->eq_phase, ui->playing,
+                    ui->playing ? th->primary : th->on_surface_variant);
+    char np_line[64];
+    snprintf(np_line, sizeof(np_line), "%s · %s", ui->playing ? TR("后台播放", "BG Audio") : TR("已暂停", "Paused"), m0_ui_track_title(ui, ui->active_track));
+    m0_gfx_draw_utf8(g, 38.0f, 211.0f, 182.0f, np_line, 12, M0_WEIGHT_MEDIUM,
+                     th->on_surface_variant, M0_ALIGN_LEFT);
+}
+
+static void render_brick_game(m0_ui *ui) {
+    if (ui->app_mode != M0_APP_BRICK) return;
+    m0_gfx *g = &ui->gfx;
+    const m0_theme *th = &ui->theme_cur;
+    uint32_t bat_track = ui_blend_rgb(th->surface, th->on_surface_variant, 0.48f);
+
+    /* Subtle retro-dark playfield harmonizing with current theme */
+    m0_gfx_clear(g, ui_blend_rgb(0xFF06070Au, th->surface, 0.65f));
+
+    /* Compact top HUD: Back arrow | Score | Level | Lives dots | Unified 7-seg battery ring */
+    m0_gfx_fill_rrect(g, 6.0f, 3.0f, 22.0f, 22.0f, 11.0f, th->surface_high);
+    m0_icon_back_arrow(g, 17.0f, 14.0f, 9.5f, th->on_surface);
+
+    char sc_buf[20];
+    snprintf(sc_buf, sizeof(sc_buf), "%d", ui->brick_score);
+    m0_gfx_draw_utf8(g, 34.0f, 6.0f, 68.0f, sc_buf, 14, M0_WEIGHT_SEMIBOLD,
+                     th->on_surface, M0_ALIGN_LEFT);
+
+    char lv_buf[12];
+    snprintf(lv_buf, sizeof(lv_buf), "L%d", ui->brick_level);
+    m0_gfx_draw_utf8(g, 118.0f, 7.0f, 36.0f, lv_buf, 12, M0_WEIGHT_MEDIUM,
+                     th->primary, M0_ALIGN_CENTER);
+
+    for (int l = 0; l < 3; l++) {
+        float lx = 176.0f + (float)l * 10.0f;
+        m0_gfx_fill_circle(g, lx, 13.0f, 3.0f,
+                           (l < ui->brick_lives) ? 0xFFFF6B57u : with_alpha(th->outline_variant, 0.45f));
+    }
+    m0_icon_battery_ring(g, M0_BAT_RING_CX, M0_BAT_RING_CY, M0_BAT_RING_R, M0_BAT_RING_T, ui->battery_pct, ui->charging,
+                         th->on_surface, bat_track, 0xFFFF6B57u, 0xFF7EE787u);
+
+    /* Subtle playfield boundary line */
+    m0_gfx_fill_rrect(g, BRICK_WALL_L, BRICK_TOP_Y - 1.0f, BRICK_WALL_R - BRICK_WALL_L, 1.0f, 0.5f,
+                      with_alpha(th->outline_variant, 0.45f));
+
+    /* Classic iPod rainbow-tiered bricks (harmonized tonal colors) */
+    static const uint32_t k_row_col[M0_BRICK_ROWS] = {
+        0xFFFF6B6Bu, /* row 0: coral red (30pt) */
+        0xFFFFB26Bu, /* row 1: amber (20pt) */
+        0xFFFFE066u, /* row 2: warm gold (20pt) */
+        0xFF7EE787u, /* row 3: mint green (10pt) */
+        0xFF70DAF4u  /* row 4: sky cyan (10pt) */
+    };
+    for (int r = 0; r < M0_BRICK_ROWS; r++) {
+        float by = BRICK_GRID_Y0 + (float)r * (BRICK_H + BRICK_GAP_Y);
+        uint32_t col = k_row_col[r];
+        uint32_t hi = ui_blend_rgb(col, 0xFFFFFFFFu, 0.35f);
+        for (int c = 0; c < M0_BRICK_COLS; c++) {
+            if (!ui->brick_alive[r][c]) continue;
+            float bx = BRICK_GRID_X0 + (float)c * (BRICK_W + BRICK_GAP_X);
+            m0_gfx_fill_rrect(g, bx, by, BRICK_W, BRICK_H, 3.0f, col);
+            m0_gfx_fill_rrect(g, bx + 2.0f, by + 1.5f, BRICK_W - 4.0f, 2.2f, 1.1f, with_alpha(hi, 0.65f));
+        }
+    }
+
+    /* Paddle & ball */
+    m0_gfx_fill_rrect(g, ui->brick_paddle_x, BRICK_PAD_Y, BRICK_PAD_W, BRICK_PAD_H, 4.0f, th->primary);
+    m0_gfx_fill_rrect(g, ui->brick_paddle_x + 4.0f, BRICK_PAD_Y + 1.5f, BRICK_PAD_W - 8.0f, 2.0f, 1.0f,
+                      with_alpha(0xFFFFFFFFu, 0.50f));
+    m0_gfx_fill_circle(g, ui->brick_ball_x, ui->brick_ball_y, BRICK_BALL_R, 0xFFFFFFFFu);
+
+    /* Ready hint or Win/Game Over overlay */
+    if (ui->brick_state == M0_BRICK_READY) {
+        m0_gfx_draw_utf8(g, 120.0f, 162.0f, 210.0f,
+                         TR("点屏或按旋钮发球", "Tap or Enter to serve"), 14, M0_WEIGHT_MEDIUM,
+                         with_alpha(th->on_surface, 0.90f), M0_ALIGN_CENTER);
+        m0_gfx_draw_utf8(g, 120.0f, 184.0f, 210.0f,
+                         TR("滚轮向下向左 · 向上向右", "Wheel Down=L · Up=R"), 12, M0_WEIGHT_REGULAR,
+                         with_alpha(th->on_surface_variant, 0.85f), M0_ALIGN_CENTER);
+    } else if (ui->brick_state == M0_BRICK_WIN || ui->brick_state == M0_BRICK_OVER) {
+        bool win = (ui->brick_state == M0_BRICK_WIN);
+        m0_gfx_fill_rrect(g, 0.0f, 0.0f, M0_W, M0_H, 0.0f, with_alpha(0xFF000000u, 0.48f));
+        m0_gfx_draw_shadow_rrect(g, 24.0f, 78.0f, 192.0f, 92.0f, 18.0f, 14.0f, 6.0f, 0.55f);
+        m0_gfx_fill_rrect(g, 24.0f, 78.0f, 192.0f, 92.0f, 18.0f, th->surface_highest);
+        m0_gfx_draw_utf8(g, 120.0f, 92.0f, 176.0f,
+                         win ? TR("本关清空！", "Level Clear!") : TR("游戏结束", "Game Over"),
+                         18, M0_WEIGHT_SEMIBOLD, win ? 0xFF7EE787u : 0xFFFF8A80u, M0_ALIGN_CENTER);
+        char sum[48];
+        snprintf(sum, sizeof(sum), TR("得分 %d · 最高 %d", "Score %d · Best %d"), ui->brick_score, ui->brick_best);
+        m0_gfx_draw_utf8(g, 120.0f, 120.0f, 176.0f, sum, 12, M0_WEIGHT_MEDIUM,
+                         th->on_surface_variant, M0_ALIGN_CENTER);
+        m0_gfx_draw_utf8(g, 120.0f, 142.0f, 176.0f,
+                         win ? TR("点按进入下一关", "Tap for next level") : TR("点按重新开始", "Tap to restart"),
+                         13, M0_WEIGHT_SEMIBOLD, th->primary, M0_ALIGN_CENTER);
     }
 }
 
@@ -7781,7 +8709,7 @@ bool m0_ui_needs_redraw(const m0_ui *ui) {
                ui->power_confirm_timer > 0.0f || ui->enter_click_timer > 0.0f ||
                ui->pwr_click_timer > 0.0f;
     }
-    if (ui->dirty || ui->playing || ui->tab_trans_active || ui->tab_decode_pending ||
+    if (ui->dirty || ui->playing || ui->app_mode == M0_APP_BRICK || ui->tab_trans_active || ui->tab_decode_pending ||
         ui->gest != M0_GEST_NONE || ui->bt_scanning || ui->lib_scanning ||
         ui->toast_timer > 0.0f || ui->vol_hold_timer > 0.0f ||
         ui->index_hud_timer > 0.0f || ui->power_confirm_timer > 0.0f ||
@@ -7808,8 +8736,10 @@ bool m0_ui_needs_redraw(const m0_ui *ui) {
         ui->queue_spring.active || ui->np_meta_sheet_spring.active || ui->settings_spring.active || ui->index_hud_spring.active ||
         ui->play_morph_spring.active || ui->tab_pill_spring.active || ui->lyrics_spring.active ||
         ui->lyrics_scroll_spring.active || ui->wheel_scroll_spring.active ||
-        ui->reader_chap_spring.active || ui->settings_wheel_spring.active ||
-        ui->settings_prefs_spring.active || ui->queue_wheel_spring.active ||
+        ui->reader_chap_spring.active || ui->reader_shelf_spring.active ||
+        ui->apps_wheel_spring.active || ui->settings_wheel_spring.active ||
+        ui->settings_prefs_spring.active || ui->settings_adv_spring.active ||
+        ui->bt_wheel_spring.active || ui->queue_wheel_spring.active ||
         ui->theme_spring.active || ui->vol_spring.active ||
         ui->wave_amp_spring.active || ui->play_color_spring.active) {
         return true;
@@ -7852,6 +8782,8 @@ void m0_ui_render(m0_ui *ui) {
     render_playlist_picker(ui);
     render_playlist_creator(ui);
     render_reader(ui);
+    render_apps_menu(ui);
+    render_brick_game(ui);
     render_edge_back_indicator(ui);
     render_volume_hud(ui, clampf(ui->vol_spring.value, 0.0f, 1.0f));
     render_toast(ui);
@@ -8049,8 +8981,8 @@ bool m0_ui_load_state(m0_ui *ui, const char *path) {
 #else
     ui->reader_book = 0;
 #endif
-    ui->reader_font_size = (pl.reader_font_size >= 0 && pl.reader_font_size <= 2) ? pl.reader_font_size : 1;
-    ui->reader_theme = (pl.reader_theme >= 0 && pl.reader_theme <= 2) ? pl.reader_theme : 1;
+    ui->reader_font_size = 2; /* Fix 45: fixed large font */
+    ui->reader_theme = 1;     /* Fix 45: fixed warm gray backdrop */
     for (int i = 0; i < 2; i++) {
         ui->reader_book_page[i] = (pl.reader_book_page[i] >= 0) ? pl.reader_book_page[i] : 0;
         ui->reader_bm_count[i] = (pl.reader_bm_count[i] < 0) ? 0
@@ -8725,11 +9657,11 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
         goto fail;
     }
 
-    /* Round 4 QA 1: 5-segment ring battery mapping verification (0%, 20%, 45%, 65%, 86%, 100%) */
+    /* Round 4 QA 1: 7-segment ring battery mapping verification (0%, 20%, 30%, 45%, 60%, 75%, 86%, 100%) */
     {
-        const int test_pcts[6] = {0, 20, 45, 65, 86, 100};
-        const int expect_segs[6] = {0, 1, 2, 3, 4, 5};
-        for (int i = 0; i < 6; i++) {
+        const int test_pcts[8] = {0, 20, 30, 45, 60, 75, 86, 100};
+        const int expect_segs[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        for (int i = 0; i < 8; i++) {
             int got = m0_battery_ring_segments(test_pcts[i]);
             if (got != expect_segs[i]) {
                 fprintf(stderr, "[Round 4 QA] FAIL battery ring pct=%d got=%d expect=%d\n",
@@ -8737,7 +9669,7 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
                 goto fail;
             }
         }
-        printf("[Round 4 QA] Battery 5-seg ring PASS (0%%->0, 20%%->1[low], 45%%->2, 65%%->3, 86%%->4, 100%%->5)\n");
+        printf("[Round 4 QA] Battery 7-seg ring PASS (0%%->0, 20%%->1[low], 30%%->2, 45%%->3, 60%%->4, 75%%->5, 86%%->6, 100%%->7)\n");
     }
 
     /* Round 4 QA 2: Volume HUD renders strictly ZERO text/digit draw calls */
@@ -9197,6 +10129,54 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
         printf("[Round 11 QA] Pocket TXT Reader PASS (pages sm=%d<=md=%d<=lg=%d, wheel page-flip, progress kept, bg D/T, edge-back)\n",
                tot_sm, tot_md, tot_lg);
 
+        /* Fix 46 QA: Apps perspective menu + iPod Brick Breaker (Down=Left, Up=Right) */
+        m0_ui_init(ui, ui->gfx.font);
+        apps_open_menu(ui);
+        if (ui->app_mode != M0_APP_MENU || ui->apps_cursor != 0) goto fail;
+        m0_input_event aw_dn = {M0_IN_WHEEL, 0, 0, -1, M0_KEY_NONE};
+        m0_input_event aw_up = {M0_IN_WHEEL, 0, 0, 1, M0_KEY_NONE};
+        m0_ui_handle_input(ui, &aw_dn, 1.0f / 60.0f);
+        if (ui->apps_cursor != 1) goto fail;
+        apps_activate_item(ui, 1); /* Reader from Apps */
+        if (ui->reader_mode != M0_RDR_SHELF || !ui->reader_from_apps) goto fail;
+        perform_edge_back(ui);
+        if (ui->app_mode != M0_APP_MENU || ui->reader_mode != M0_RDR_CLOSED) goto fail;
+        m0_ui_handle_input(ui, &aw_up, 1.0f / 60.0f);
+        if (ui->apps_cursor != 0) goto fail;
+        apps_activate_item(ui, 0); /* Brick Breaker */
+        if (ui->app_mode != M0_APP_BRICK || ui->brick_left != M0_BRICK_ROWS * M0_BRICK_COLS) goto fail;
+        float px0 = ui->brick_paddle_x;
+        m0_ui_handle_input(ui, &aw_dn, 1.0f / 60.0f); /* DOWN -> LEFT */
+        if (ui->brick_paddle_x >= px0) {
+            fprintf(stderr, "[Brick QA] FAIL down wheel did not move paddle left (%.1f -> %.1f)\n", px0, ui->brick_paddle_x);
+            goto fail;
+        }
+        float px1 = ui->brick_paddle_x;
+        m0_ui_handle_input(ui, &aw_up, 1.0f / 60.0f); /* UP -> RIGHT */
+        if (ui->brick_paddle_x <= px1) {
+            fprintf(stderr, "[Brick QA] FAIL up wheel did not move paddle right (%.1f -> %.1f)\n", px1, ui->brick_paddle_x);
+            goto fail;
+        }
+        /* Serve ball and verify physics hits a brick within a few seconds */
+        brick_launch_or_restart(ui);
+        if (ui->brick_state != M0_BRICK_PLAYING) goto fail;
+        /* Aim ball directly beneath a live brick to deterministically test collision & scoring */
+        ui->brick_ball_x = BRICK_GRID_X0 + BRICK_W * 0.5f;
+        ui->brick_ball_y = BRICK_GRID_Y0 + (M0_BRICK_ROWS - 1) * (BRICK_H + BRICK_GAP_Y) + BRICK_H + BRICK_BALL_R + 1.0f;
+        ui->brick_ball_vx = 0.0f;
+        ui->brick_ball_vy = -120.0f;
+        for (int k = 0; k < 20; k++) brick_step_physics(ui, 0.016f);
+        if (ui->brick_score <= 0 || ui->brick_left >= M0_BRICK_ROWS * M0_BRICK_COLS) {
+            fprintf(stderr, "[Brick QA] FAIL brick collision score=%d left=%d\n", ui->brick_score, ui->brick_left);
+            goto fail;
+        }
+        perform_edge_back(ui);
+        if (ui->app_mode != M0_APP_MENU) goto fail;
+        perform_edge_back(ui);
+        if (ui->app_mode != M0_APP_CLOSED) goto fail;
+        printf("[Brick QA] PASS (Apps wheel, Brick down=L/up=R, score=%d, left=%d/%d, back->Apps->closed)\n",
+               ui->brick_score, ui->brick_left, M0_BRICK_ROWS * M0_BRICK_COLS);
+
         /* Round 12 QA: Auto-parsed novel chapters + centered perspective wheel chapter picker */
         m0_ui_init(ui, ui->gfx.font);
         reader_open_book(ui, 0); /* 海边书信集 (8 chapters) */
@@ -9307,10 +10287,10 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
         }
         int vol_pre = ui->volume;
         ui->reader_mode = M0_RDR_MENU;
-        m0_input_event bm_vp = {M0_IN_POINTER_DOWN, 197.0f, 188.0f, 0, M0_KEY_NONE};
-        m0_ui_handle_input(ui, &bm_vp, 1.0f / 60.0f);
+        m0_input_event bm_vw = {M0_IN_WHEEL, 0, 0, -1, M0_KEY_NONE};
+        m0_ui_handle_input(ui, &bm_vw, 1.0f / 60.0f);
         if (ui->volume <= vol_pre) goto fail;
-        printf("[Round 15 QA] Live lyrics wiring + Reader bookmarks/auto-sleep-exempt/vol PASS (6 src modes, bm kept on resize)\n");
+        printf("[Round 15 QA] Live lyrics wiring + Reader bookmarks/auto-sleep-exempt/wheel-vol PASS (6 src modes, bm kept on resize)\n");
 
         /* Round 16 QA: Real sleep timer countdown expiry + atomic save/load + corruption reject */
         m0_ui_init(ui, ui->gfx.font);
@@ -9753,7 +10733,8 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
     reader_refresh_all_totals(ui);
     ui->reader_book_page[0] = 2; /* 3 / N */
     ui->reader_book_page[1] = 1; /* 2 / N */
-    ui->reader_shelf_cursor = 1;
+    ui->reader_shelf_cursor = 0;
+    m0_spring_snap(&ui->reader_shelf_spring, 0.0f);
     ui->reader_mode = M0_RDR_SHELF;
     ui->eq_phase = 0.6f;
     m0_ui_render(ui);
@@ -9761,10 +10742,10 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
     snprintf(path, sizeof(path), "%s/%s", out_dir, names[24]);
     if (!m0_gfx_write_png(path, stills[24], M0_W, M0_H)) goto fail;
 
-    /* 25: Pocket TXT Reader Reading Page (暖灰暗底, 中号字, 海边书信集 第1页带章节高亮) */
+    /* 25: Pocket TXT Reader Reading Page (固定暖灰暗底, 固定大号字, 海边书信集 第1页带章节高亮) */
     reader_open_book(ui, 0);
     ui->reader_theme = 1; /* 暖灰暗底 */
-    ui->reader_font_size = 1;
+    ui->reader_font_size = 2;
     ui->reader_book_page[0] = 0;
     ui->reader_dirty = true;
     m0_ui_render(ui);
@@ -9772,8 +10753,8 @@ bool m0_ui_dump_all_stills(m0_ui *ui, const char *out_dir) {
     snprintf(path, sizeof(path), "%s/%s", out_dir, names[25]);
     if (!m0_gfx_write_png(path, stills[25], M0_W, M0_H)) goto fail;
 
-    /* 26: Pocket TXT Reader Menu Overlay (pure black OLED + font/theme + Chapter button) */
-    ui->reader_theme = 0; /* 纯黑 OLED */
+    /* 26: Pocket TXT Reader Menu Overlay (warm gray + wheel-volume hint + 3 actions) */
+    ui->reader_theme = 1; /* 暖灰暗底 */
     ui->reader_mode = M0_RDR_MENU;
     m0_ui_render(ui);
     memcpy(stills[26], ui->gfx.fb, M0_W * M0_H * sizeof(uint32_t));

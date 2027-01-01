@@ -1526,19 +1526,21 @@ void m0_icon_battery(m0_gfx *g, float x, float y, int pct, uint32_t frame_color,
     }
 }
 
-/* 5-segment battery threshold mapping (nearest 20%, non-zero clamped to >=1):
- *   0%       -> 0 segments
- *   1..29%   -> 1 segment  (<=20% uses warm low-battery warning color)
- *   30..49%  -> 2 segments
- *   50..69%  -> 3 segments
- *   70..89%  -> 4 segments
- *   90..100% -> 5 segments */
+/* 7-segment battery threshold mapping (non-zero clamped to >=1):
+ *   0%        -> 0 segments
+ *   1..21%    -> 1 segment  (<=20% uses warm low-battery warning color)
+ *   22..35%   -> 2 segments
+ *   36..49%   -> 3 segments
+ *   50..64%   -> 4 segments
+ *   65..78%   -> 5 segments
+ *   79..92%   -> 6 segments
+ *   93..100%  -> 7 segments */
 int m0_battery_ring_segments(int pct) {
     if (pct <= 0) return 0;
-    if (pct >= 90) return 5;
-    int seg = (pct + 10) / 20;
+    if (pct >= 93) return 7;
+    int seg = (pct * 7 + 50) / 100;
     if (seg < 1) seg = 1;
-    if (seg > 5) seg = 5;
+    if (seg > 7) seg = 7;
     return seg;
 }
 
@@ -1560,8 +1562,8 @@ void m0_icon_battery_ring(m0_gfx *g,
 
     const float pi = 3.14159265359f;
     const float two_pi = 6.28318530718f;
-    const float sector = two_pi / 5.0f;         /* 72 deg per segment */
-    const float gap_rad = 24.0f * (pi / 180.0f);/* crisp 24 deg visual gap between arcs */
+    const float sector = two_pi / 7.0f;         /* ~51.4 deg per segment */
+    const float gap_rad = 16.0f * (pi / 180.0f);/* crisp 16 deg visual gap between 7 arcs */
     const float half_span = (sector - gap_rad) * 0.5f;
     const float half_t = thickness * 0.5f;
 
@@ -1594,7 +1596,7 @@ void m0_icon_battery_ring(m0_gfx *g,
 
             int seg = (int)(ang / sector);
             if (seg < 0) seg = 0;
-            if (seg > 4) seg = 4;
+            if (seg > 6) seg = 6;
 
             float seg_mid = ((float)seg + 0.5f) * sector;
             float d_ang = fabsf(ang - seg_mid) - half_span;

@@ -4811,27 +4811,29 @@ static bool test_fix40_bt_ui_and_standby(m0_font_provider font) {
         g_ui.settings_page = M0_SET_BT;
         m0_spring_snap(&g_ui.settings_spring, 1.0f);
         g_ui.bt_list_scroll = 0;
+        m0_spring_snap(&g_ui.bt_wheel_spring, 0.0f);
         g_ui.bt_paired_idx = -1;
         g_ui.bt_enabled = false;
         g_ui.bt_connecting = false;
         g_ui.bt_connected = false;
 
-        /* Wheel scrolls the 6-device list (max_scroll = 3). */
+        /* Wheel scrolls the 6-device perspective wheel (0 -> 1). */
         m0_input_event wh = {M0_IN_WHEEL, 0, 0, 1, M0_KEY_NONE};
         m0_ui_handle_input(&g_ui, &wh, 0.016f);
         ok = ok && (g_ui.bt_list_scroll == 1);
 
-        /* Drag up by two rows scrolls to the bottom without selecting anything. */
+        /* Drag up scrolls down the perspective wheel without selecting anything. */
         m0_input_event d0 = {M0_IN_POINTER_DOWN, 120.0f, 220.0f, 0, M0_KEY_NONE};
-        m0_input_event mv = {M0_IN_POINTER_MOVE, 120.0f, 136.0f, 0, M0_KEY_NONE};
-        m0_input_event u0 = {M0_IN_POINTER_UP, 120.0f, 136.0f, 0, M0_KEY_NONE};
+        m0_input_event mv = {M0_IN_POINTER_MOVE, 120.0f, 68.0f, 0, M0_KEY_NONE};
+        m0_input_event u0 = {M0_IN_POINTER_UP, 120.0f, 68.0f, 0, M0_KEY_NONE};
         m0_ui_handle_input(&g_ui, &d0, 0.016f);
         m0_ui_handle_input(&g_ui, &mv, 0.016f);
         m0_ui_handle_input(&g_ui, &u0, 0.016f);
-        ok = ok && (g_ui.bt_list_scroll == 3) && (g_ui.bt_paired_idx == -1);
+        ok = ok && (g_ui.bt_list_scroll == 5) && (g_ui.bt_paired_idx == -1);
 
-        /* Tap visible row 2 (device index scroll+2 = 5): must show connecting, NOT connected. */
-        float ty = 110.0f + 2.0f * 42.0f + 15.0f;
+        /* Tap centered lens (device index 5): must show connecting, NOT connected. */
+        m0_spring_snap(&g_ui.bt_wheel_spring, (float)g_ui.bt_list_scroll);
+        float ty = 166.0f;
         m0_input_event d1 = {M0_IN_POINTER_DOWN, 120.0f, ty, 0, M0_KEY_NONE};
         m0_input_event u1 = {M0_IN_POINTER_UP, 120.0f, ty, 0, M0_KEY_NONE};
         m0_ui_handle_input(&g_ui, &d1, 0.016f);

@@ -79,7 +79,8 @@ typedef enum {
     M0_SET_SYSTEM  = 5,
     M0_SET_WHEEL   = 6,
     M0_SET_ADVANCED= 7,
-    M0_SET_PREFS   = 8
+    M0_SET_PREFS   = 8,
+    M0_SET_EQ      = 9
 } m0_settings_page;
 
 typedef enum {
@@ -96,6 +97,22 @@ typedef enum {
     M0_RDR_MENU     = 3,
     M0_RDR_CHAPTERS = 4
 } m0_reader_mode;
+
+typedef enum {
+    M0_APP_CLOSED = 0,
+    M0_APP_MENU   = 1,
+    M0_APP_BRICK  = 2
+} m0_app_mode;
+
+typedef enum {
+    M0_BRICK_READY   = 0,
+    M0_BRICK_PLAYING = 1,
+    M0_BRICK_WIN     = 2,
+    M0_BRICK_OVER    = 3
+} m0_brick_state;
+
+#define M0_BRICK_ROWS 5
+#define M0_BRICK_COLS 6
 
 typedef enum {
     M0_BT_TX = 0, /* Transmit to headphones */
@@ -177,9 +194,13 @@ typedef enum {
     M0_GEST_TAP_QS,
     M0_GEST_EDGE_BACK,
     M0_GEST_RDR_CHAPS,
+    M0_GEST_RDR_SHELF,
     M0_GEST_SETTINGS_WHEEL,
     M0_GEST_QUEUE_WHEEL,
-    M0_GEST_BT_LIST
+    M0_GEST_BT_LIST,
+    M0_GEST_EQ_DRAG,
+    M0_GEST_APPS_WHEEL,
+    M0_GEST_BRICK_PAD
 } m0_gesture_state;
 
 typedef struct {
@@ -322,8 +343,10 @@ typedef struct {
     m0_settings_page settings_page;
     int settings_cursor;
     int settings_prefs_cursor;
+    int settings_adv_cursor;
     int eq_preset;        /* 0=关, 1=流行, 2=摇滚, 3=人声, 4=爵士, 5=自定义 */
     int eq_bands[5];      /* -6..+6 dB (60/230/910/3.6k/14k) */
+    int eq_sel_band;      /* 0..4 selected band on M0_SET_EQ */
     int dac_filter;       /* 0..1 ES9219C filters supported by stock kernel 0xc0044d19 */
     int lr_balance;       /* -6..+6 (L..C..R) */
     bool gapless;
@@ -399,6 +422,24 @@ typedef struct {
     int reader_bm_page[M0_READER_MAX_BOOKS][8];    /* cached page numbers */
     float reader_chap_drag_start;
     m0_spring reader_chap_spring;
+    bool reader_from_apps;
+
+    /* Apps launcher (perspective wheel: Brick Breaker / TXT Reader) + iPod Brick Breaker game */
+    m0_app_mode app_mode;
+    int apps_cursor;
+    m0_spring apps_wheel_spring;
+    m0_brick_state brick_state;
+    uint8_t brick_alive[M0_BRICK_ROWS][M0_BRICK_COLS];
+    float brick_ball_x;
+    float brick_ball_y;
+    float brick_ball_vx;
+    float brick_ball_vy;
+    float brick_paddle_x;
+    int brick_score;
+    int brick_best;
+    int brick_lives;
+    int brick_level;
+    int brick_left;
 
     /* iPod Classic + Nano 6 UX enhancements (Round 9) */
     float sim_time;
@@ -445,6 +486,9 @@ typedef struct {
     m0_spring wheel_scroll_spring;  /* Spatial: centered perspective wheel row index */
     m0_spring settings_wheel_spring;/* Spatial: centered settings root wheel index */
     m0_spring settings_prefs_spring;/* Spatial: centered settings prefs wheel index */
+    m0_spring settings_adv_spring;  /* Spatial: centered advanced settings wheel index */
+    m0_spring bt_wheel_spring;      /* Spatial: centered BT device wheel index */
+    m0_spring reader_shelf_spring;  /* Spatial: centered reader shelf book wheel index */
     m0_spring queue_wheel_spring;   /* Spatial: centered play queue wheel index */
     m0_spring theme_spring;         /* Effects: 0..1 OKLab tonal palette crossfade */
     m0_spring vol_spring;           /* Effects: 0 = hidden, 1 = Volume HUD visible */
