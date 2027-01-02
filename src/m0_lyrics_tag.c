@@ -1322,6 +1322,18 @@ int m0_tag_read_duration_sec(const char *audio_path) {
         return 0;
     }
 
+    /* MP3/MP2 only: avoid misinterpreting stray 0xFF 0xFB bytes in mp4/mkv/webm/opus/etc. as MPEG audio */
+    {
+        const char *dot = strrchr(audio_path, '.');
+        bool is_mp = false;
+        if (dot && dot[1] && dot[2] && dot[3] && !dot[4]) {
+            char c1 = (char)tolower((unsigned char)dot[1]);
+            char c2 = (char)tolower((unsigned char)dot[2]);
+            char c3 = (char)tolower((unsigned char)dot[3]);
+            is_mp = (c1 == 'm' && c2 == 'p' && (c3 == '3' || c3 == '2'));
+        }
+        if (!is_mp) { fclose(fp); return 0; }
+    }
     /* MP3: skip optional ID3v2 header, locate first MPEG Layer III frame sync + Xing/Info/VBRI or CBR fallback */
     if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
     off_t fsize = ftello(fp);

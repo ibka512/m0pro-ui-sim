@@ -342,11 +342,16 @@ static bool is_audio_ext(const char *name) {
         ext[i] = (char)tolower((unsigned char)*p);
     }
     ext[i] = '\0';
-    return strcmp(ext, "mp3") == 0 || strcmp(ext, "flac") == 0 ||
-           strcmp(ext, "wav") == 0 || strcmp(ext, "m4a") == 0 ||
-           strcmp(ext, "aac") == 0 || strcmp(ext, "ogg") == 0 ||
-           strcmp(ext, "ape") == 0 || strcmp(ext, "dsf") == 0 ||
-           strcmp(ext, "dff") == 0;
+    static const char *const k_exts[] = {
+        "mp3", "mp2", "flac", "wav", "m4a", "m4b", "aac", "alac",
+        "ogg", "opus", "ape", "dsf", "dff", "aiff", "aif", "wma",
+        "wv", "tta", "tak", "mpc", "dts",
+        "mp4", "mkv", "webm"
+    };
+    for (size_t k = 0; k < sizeof(k_exts) / sizeof(k_exts[0]); k++) {
+        if (strcmp(ext, k_exts[k]) == 0) return true;
+    }
+    return false;
 }
 
 static void scan_dir_rec(const char *dir_path, int depth, m0_tf_library *lib) {
@@ -613,7 +618,7 @@ static inline uint16_t argb32_to_rgb565(uint32_t c) {
  *     -> bind("/tmp/sock_play") -> listen(fd, 1) -> accept()
  *   - hciplayer is the CLIENT: connect("/tmp/sock_play")
  *   - Framing: raw ASCII "{cmd\\payload}" with NO newline, NO length prefix, NO NUL.
- *   See FIRMWARE_NOTES.md
+ *   See HCIPLAYER_IPC.md
  */
 typedef struct {
     int listen_fd;
@@ -4919,6 +4924,46 @@ static bool test_fix42_brightness_floor(m0_font_provider font) {
 }
 
 /* Fix 44: phone-side AVRCP volume parsers + instant power-press wake. */
+static bool test_fix47_audio_formats(void) {
+    static const char *const k_yes[] = {
+        "a.mp3", "a.mp2", "a.flac", "a.wav", "a.m4a", "a.m4b", "a.aac", "a.alac",
+        "a.ogg", "a.opus", "a.OPUS", "a.ape", "a.dsf", "a.dff", "a.aiff", "a.AIFF",
+        "a.aif", "a.wma", "a.wv", "a.tta", "a.tak", "a.mpc", "a.dts",
+        "a.mp4", "a.MP4", "a.mkv", "a.webm", "a.WEBM"
+    };
+    static const char *const k_no[] = {
+        "a.txt", "a.jpg", "a.lrc", "a.cue", "a.part", "noext", "a.avi", "a.mov"
+    };
+    for (size_t i = 0; i < sizeof(k_yes) / sizeof(k_yes[0]); i++) {
+        if (!is_audio_ext(k_yes[i])) {
+            fprintf(stderr, "DIAG-F47: rejected %s\n", k_yes[i]);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < sizeof(k_no) / sizeof(k_no[0]); i++) {
+        if (is_audio_ext(k_no[i])) {
+            fprintf(stderr, "DIAG-F47: accepted %s\n", k_no[i]);
+            return false;
+        }
+    }
+    /* Ensure non-MP3 containers with stray 0xFF 0xFB bytes do not get fake MP3 duration */
+    const char *fake_mp4 = "/tmp/m0_f47_fake.mp4";
+    FILE *fp = fopen(fake_mp4, "wb");
+    if (!fp) return false;
+    uint8_t junk[256];
+    memset(junk, 0, sizeof(junk));
+    junk[32] = 0xFFu; junk[33] = 0xFBu; junk[34] = 0x90u; junk[35] = 0x00u;
+    fwrite(junk, 1, sizeof(junk), fp);
+    fclose(fp);
+    int dur = m0_tag_read_duration_sec(fake_mp4);
+    remove(fake_mp4);
+    if (dur != 0) {
+        fprintf(stderr, "DIAG-F47: fake mp4 returned dur=%d\n", dur);
+        return false;
+    }
+    return true;
+}
+
 static bool test_fix44_avrcp_and_wake(m0_font_provider font) {
     bool ok = bt_parse_avrcp_volume("   variant uint16 87\n") == 87 &&
               bt_parse_avrcp_volume("   87\n") == 87 &&
@@ -6000,25 +6045,27 @@ static int run_self_test(const char *font_path) {
     bool fix42_ok = test_fix42_brightness_floor(font);
     /* Verify Fix 44 AVRCP volume parsing + instant power-press wake */
     bool fix44_ok = test_fix44_avrcp_and_wake(font);
+    /* Verify Fix 47 extended audio formats + mp4/mkv/webm audio-only scan + duration guard */
+    bool fix47_ok = test_fix47_audio_formats();
 
     /* Verify UI core memory strictly < 1.50 MB */
     bool mem_ok = (m0_ui_core_memory_bytes() < (size_t)(1.50 * 1024.0 * 1024.0));
 
     if (scan_cnt != 3 || !sort_ok || !cache_ok || !fmt_ok || !audio_hw_ok || !gapless_ipc_ok || !boot_pol_ok ||
         !m3u_ok || !gbk_reader_ok || !pwr_dedupe_ok || !tag_cat_ok || !rotary_ok || !no_demo_ok || !state_fav_ok ||
-        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !fix33_ok || !fix40_ok || !fix41_ok || !fix42_ok || !fix44_ok || !mem_ok) {
-        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d f33=%d f40=%d f41=%d f42=%d f44=%d mem=%d)\n",
+        !folder_create_ok || !no_cutoff_ok || !ipc_next_ok || !power_ok || !cover_safe_ok || !hd_cover_ok || !bt_hw_ok || !async_cover_ok || !fix31_ok || !cue_expand_ok || !fix33_ok || !fix40_ok || !fix41_ok || !fix42_ok || !fix44_ok || !fix47_ok || !mem_ok) {
+        fprintf(stderr, "ERROR: self-test failed (scan=%d sort=%d cache=%d fmt=%d hw=%d gap=%d boot=%d m3u=%d gbk=%d pwrdedup=%d tagcat=%d rot=%d[%d,%d,%d,%d] nodemo=%d fav=%d fld=%d nocut=%d ipcnext=%d pwr=%d cov=%d hd=%d bt=%d async=%d f31=%d cue=%d f33=%d f40=%d f41=%d f42=%d f44=%d f47=%d mem=%d)\n",
                 scan_cnt, (int)sort_ok, (int)cache_ok, (int)fmt_ok, (int)audio_hw_ok,
                 (int)gapless_ipc_ok, (int)boot_pol_ok, (int)m3u_ok, (int)gbk_reader_ok,
                 (int)pwr_dedupe_ok, (int)tag_cat_ok,
                 (int)rotary_ok, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
                 (int)no_demo_ok, (int)state_fav_ok, (int)folder_create_ok, (int)no_cutoff_ok,
-                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)fix33_ok, (int)fix40_ok, (int)fix41_ok, (int)fix42_ok, (int)fix44_ok, (int)mem_ok);
+                (int)ipc_next_ok, (int)power_ok, (int)cover_safe_ok, (int)hd_cover_ok, (int)bt_hw_ok, (int)async_cover_ok, (int)fix31_ok, (int)cue_expand_ok, (int)fix33_ok, (int)fix40_ok, (int)fix41_ok, (int)fix42_ok, (int)fix44_ok, (int)fix47_ok, (int)mem_ok);
         m0_platform_ft_font_shutdown();
         return 1;
     }
 
-    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | fix33-perf=OK | fix40=OK | fix41=OK | fix42=OK | fix44=OK | mem=%.2fMB\n",
+    printf("[Linux Backend Self-Test] PASS: FT2 CJK=4 nonzero=%d rgb565=0x%04X | TF=%d/3(sorted+cache) | IPC=12/12+eq+gapless+nextstatus | dac-hw=bal+gain+flt | boot-pol=OK | m3u=OK | txt-gbk=OK | pwr-dedupe=OK | tag+artist+album=OK | rotary=quad(%d/%d)+pulse(%d/%d) | no-demo=OK | fav-v2=OK | fld-create=OK | no-240s-cut=OK | power-2tap=OK | cover-safe=OK | hd-cover=OK | bt-hw=OK | async-cover=OK | fix31-stock=OK | cue-expand=OK | fix33-perf=OK | fix40=OK | fix41=OK | fix42=OK | fix44=OK | fix47=OK | mem=%.2fMB\n",
            nonzero_total, px565, scan_cnt, cw_sum, ccw_sum, pulse_cw, pulse_ccw,
            (double)m0_ui_core_memory_bytes() / (1024.0 * 1024.0));
 

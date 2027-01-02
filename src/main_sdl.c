@@ -123,7 +123,10 @@ static bool sim_is_audio_ext(const char *name) {
     const char *dot = strrchr(name, '.');
     if (!dot || dot == name) return false;
     static const char *const k_exts[] = {
-        ".flac", ".mp3", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".dsf", ".dff"
+        ".mp3", ".mp2", ".flac", ".wav", ".m4a", ".m4b", ".aac", ".alac",
+        ".ogg", ".opus", ".ape", ".dsf", ".dff", ".aiff", ".aif", ".wma",
+        ".wv", ".tta", ".tak", ".mpc", ".dts",
+        ".mp4", ".mkv", ".webm"
     };
     for (size_t i = 0; i < sizeof(k_exts) / sizeof(k_exts[0]); i++) {
         if (strcasecmp(dot, k_exts[i]) == 0) return true;

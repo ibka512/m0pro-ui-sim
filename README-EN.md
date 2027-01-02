@@ -6,10 +6,11 @@ An open-source **C11 custom 240×240 touch UI** for the **Shanling M0 Pro** (Ing
 > Unofficial hobby project, not affiliated with Shanling. This repository contains **no stock firmware, no private signing keys, no sysroot libraries, and no third-party copyrighted audio**. Flash at your own risk; **delete `m0pro-ui.marker`** on your TF card to revert immediately to the stock UI or Rockbox.
 
 - **Live Browser Demo (WebAssembly)**: <https://ibka512.github.io/m0pro-ui-sim/>
-- **Prebuilt Binaries (EN & ZH)**: <https://github.com/ibka512/m0pro-ui-sim/releases> *(latest: `v0.46` pre-release)*
+- **Prebuilt Binaries (EN & ZH)**: <https://github.com/ibka512/m0pro-ui-sim/releases> *(latest: `v0.47` pre-release)*
 - **Chinese README & Flashing Guide**: [README.md](README.md) · [FLASHING.md](FLASHING.md) · [Engineering Postmortem (ZH)](docs/POSTMORTEM.md)
 - **Core Memory Footprint**: `1.43 MB` (`1,503,464 B`, strictly `< 1.50 MB`)
-- **Latest Fixes (v0.46)**:
+- **Latest Fixes (v0.47)**:
+  - **Expanded audio formats & audio-only container scan (Fix 47, pending hardware check)**: unified device and simulator scanner from 9 to **24 extensions** (added `opus / aiff / aif / wma / alac / m4b / mp2 / wv / tta / tak / mpc / dts` plus `.mp4 / .mkv / .webm` for audio-only playback via stock `hciplayer`); guarded MP3 duration probing so non-MP3 containers no longer report bogus durations from stray `0xFF 0xFB` bytes (`+0 B` core RAM). Note: metadata/cover tags for the newly added formats currently fall back safely to filename display.
   - **Bluetooth power & auto-disconnect (Fix 34–38, hardware-verified)**: Confirmed stock `shanling-play` enables `axp2101_aldo1` (3.3 V BT rail) via `/dev/shanling_dac` `ioctl(0xc0044d0e, val=1/0)` — fixes `OP_H5_SYNC` timeout (`hci0 ready=1`, zero freeze loop). Non-blocking background `bluetoothctl info <MAC>` polling (every 2.5 s, 2-strike debounce) auto-pauses and reverts `outputway=0` when headphones power off.
   - **Fast browsing for 2,999 tracks (Fix 34 & 38, hardware-verified)**: `112×112` direct preview decode + `16ms` debounce, right-edge fast-jump scrub bar (`0%→100%` jump + centered initial HUD), and 6-gear wheel acceleration (`1→2→4→12→32→64` tracks/tick, `0.28s` half-turn window).
   - **D-Bus codec & Synclink wiring (Fix 39, pending hardware check)**: Extracted `libbtctl.so` from `system.ubi` and wired non-blocking `dbus-send --system` calls to `shanling.bluez` (`SetCodecPriority`, `SetSynclink`) and `shanling.bluealsa` (`SetLDACQuality`).
